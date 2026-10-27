@@ -14,7 +14,10 @@
   *       超过 15s 读不到 DI 就丢弃过期的 cut/break, 清掉由 DI 导出的报警
   *       (time_ok 保护, 参考文档 5.4; 工作灯不受影响)
   *    4. 根据报警真值表计算 蜂鸣器/报警灯/工作灯 状态
+  *       (报警真值表的 alarm 项 = 本板报警 || 从机板报警 || 上位机心跳下发的全局报警)
   *    5. FC 05 写入IO联网模块 DO0(工作灯)/DO1(蜂鸣器)/DO2(报警灯)
+  *    5.5 约 1s 一次把 消音按钮/断接卡 状态以 TCP 帧 00 A5 cut break
+  *        上报上位机 (借用心跳帧的帧头与长度, 只有主机模式发)
   *    6. 写完 DO 后把全部状态以变长帧 UDP 上报上位机 (15+13*N+1 字节)
   *       (192.168.1.88:50000, 开关 g_rs485_7_log_udp_enable, 默认开;
   *        默认只在报警时才真的发, 常态静默 —— 见 DBG_LOG_ALARM_ONLY)
@@ -29,6 +32,7 @@
   *    蜂鸣器(DO1)  = (alarm || break) XOR cut
   *    报警灯(DO2)  = alarm || break || cut
   *    工作灯(DO0)  = 通信板和上位机之间的 TCP 连接正常
+  *    其中 alarm = 本板报警 || 从机通信板报警 || 上位机心跳下发的全局报警
   *    注: 参考文档中这一位是 time_ok —— "15s 内收到过对端状态更新".
   *        本板的对端是上位机服务器(TCP). 现场要求: 只要 TCP 连接未断开
   *        工作灯就点亮, 断链立即熄灭, 不叠加心跳新鲜度判决.
@@ -141,6 +145,14 @@ static void dbg_net_printf(const char *fmt, ...)
 #define RS485_7_TASK_PRIO       5      /* 与6路UART同级, 不可调低(否则被饿死) */
 #define RS485_7_TASK_STACK      512    /* 栈大小 (words); 网络调试(vsnprintf+UDP)后加大 */
 #define RS485_7_POLL_DELAY_MS   500    /* 主机轮询间隔 (ms)               */
+
+/* ---- 向上位机上报 消音按钮/断接卡 状态的周期 (ms) ----
+ * 帧: [0x00, 0xA5, 消音按钮(1=按下), 断接卡(1=断开报警)]
+ * 只是借用心跳帧的帧头(00 A5)和长度在传这两个状态, 不是心跳回执 ——
+ * 与上位机下发的心跳帧彼此独立: 上位机心跳 5s 一次, 本帧主机自己按 1s
+ * 节奏发, 不依赖本轮有没有收到心跳. 只有主机模式发 (从机不接 IO 模块,
+ * 拿不到这两个状态, 逻辑照旧). */
+#define RS485_7_TCP_STATUS_PERIOD_MS  1000U
 #define RS485_7_INIT_RETRY_MAX        3U     /* 初始化失败快速重试次数     */
 #define RS485_7_INIT_RETRY_DELAY_MS   200U   /* 快速重试间隔 (ms)          */
 #define RS485_7_INIT_RECOVER_DELAY_MS 5000U  /* 之后慢速自恢复间隔 (ms)    */
@@ -184,6 +196,13 @@ static void dbg_net_printf(const char *fmt, ...)
 /* —— 本板报警（主/从机通用）—— */
 static uint8_t  s_local_board_alarm = 0;
 
+/* —— 上位机心跳下发的全局报警参数（主/从机都记录, 只有主机参与判决）——
+ * 由 client.c 的 client_handle_rx() 在收到心跳帧时写入 (另一个任务),
+ * 只写单字节, 主循环读单字节, 天然原子, 不需要加锁.
+ * 没有新鲜度超时: 上位机断链后保持最后一次值, 由 60s 心跳超时复位(码27)
+ * 兜底 —— 报警侧宁可多报, 不能因为链路故障把正在响的报警悄悄消掉. */
+static uint8_t  s_host_alarm = 0;
+
 /* —— 主机模式专用 —— */
 static uint8_t  s_remote_board_alarm = 0;   /* 从机通信板报警状态  */
 static uint32_t s_slave_grace_start  = 0;   /* 启动宽限计时起点 (HAL_GetTick, 进主机循环前打点) */
@@ -202,6 +221,7 @@ static uint8_t  s_slave_last_err    = 0;    /* 最后一次 FC03 读从机板返
                                              * 取值表见 mbmaster/common/mbtypes.h 的
                                              * eMBErrorCode. 每次读都刷新, 成功也清 0. */
 static uint32_t s_slave_log_tick    = 0;    /* 从机模式状态日志限流计时 (HAL_GetTick) */
+static uint32_t s_tcp_status_tick   = 0;    /* TCP 状态帧 (00 A5 cut break) 发送限流计时 */
 static uint8_t  s_work_light        = 0;    /* DO0: 工作灯         */
 static uint8_t  s_buzzer            = 0;    /* DO1: 蜂鸣器         */
 static uint8_t  s_alarm_light       = 0;    /* DO2: 报警灯         */
@@ -216,6 +236,7 @@ uint8_t g_rs485_7_io_break     = 0;
 uint8_t g_rs485_7_work_light   = 0;
 uint8_t g_rs485_7_buzzer       = 0;
 uint8_t g_rs485_7_alarm_light  = 0;
+uint8_t g_rs485_7_host_alarm   = 0;
 
 /* 状态日志上报总开关 (运行期可改): 0=关闭(不建socket/不发包), 1=开启 */
 volatile uint8_t g_rs485_7_log_udp_enable = 1U;
@@ -748,6 +769,25 @@ static xMBMHandle xMBMaster7 = NULL;   /* Modbus 主机句柄 */
 static xMBSHandle xMBSlave7  = NULL;   /* Modbus 从机句柄 */
 
 /* ============================================================================
+ *  上位机全局报警参数
+ *  ---------------------------------------------------------------------------
+ *  上位机汇总所有柜子的状态后, 借心跳帧的最后一个字节下发:
+ *      00 A5 00 00 = 无报警
+ *      00 A5 00 01 = 有报警 (模块离线 / 开关量异常, 任一即报警)
+ *
+ *  本函数由 client.c 的接收线程在收到心跳后调用. 只记录参数, 不在这里
+ *  参与判决 —— 主循环下一轮 apply_alarm_truth_table() 会把它 OR 进 alarm,
+ *  这样"报警灯/蜂鸣器"与串口7原有的判决保持同一条链路、同一个周期.
+ *
+ *  ⚠ 从机模式也会被调用(上位机同样给它发心跳), 参数记录下来但没人用:
+ *    从机不驱动 DO, 逻辑照旧.
+ * ==========================================================================*/
+void rs485_7_set_host_alarm(uint8_t host_alarm)
+{
+    s_host_alarm = (host_alarm != 0U) ? 1U : 0U;
+}
+
+/* ============================================================================
  *  板级报警计算
  *  ==========================================================================*/
 
@@ -859,7 +899,15 @@ static void apply_alarm_truth_table(void)
 {
     uint8_t combined_alarm;
 
-    combined_alarm = s_local_board_alarm || s_remote_board_alarm;
+    /*
+     * alarm 项 = 本板报警 || 从机通信板报警 || 上位机心跳下发的全局报警.
+     *   前两项是串口7自己的链路 (采集盒离线/KGL + 第7路 FC03), 保持原样;
+     *   最后一项是本次新增: 现场可能只有本柜装了报警灯/蜂鸣器, 其他柜子的
+     *   板子也照常把模块在线/开关量状态发给上位机, 由上位机汇总后经心跳
+     *   最后一个字节传给每一块板. 从机板同样会收到这个参数, 但它走的是
+     *   从机分支, 不执行本函数、不驱动 DO, 逻辑照旧.
+     */
+    combined_alarm = s_local_board_alarm || s_remote_board_alarm || s_host_alarm;
 
     /* DO1: 蜂鸣器 = (alarm || break) XOR cut */
     s_buzzer = (combined_alarm || s_io_break_switch) ^ s_io_cut_switch;
@@ -896,6 +944,7 @@ static void sync_global_variables(void)
     g_rs485_7_work_light   = s_work_light;
     g_rs485_7_buzzer       = s_buzzer;
     g_rs485_7_alarm_light  = s_alarm_light;
+    g_rs485_7_host_alarm   = s_host_alarm;
 }
 
 /* ============================================================================
@@ -1100,6 +1149,54 @@ static void master_read_io_module_di(void)
 }
 
 /**
+ * @brief  约 1s 一次向上位机上报 消音按钮 / 断接卡 状态 (仅主机模式调用)
+ *
+ * 帧格式 (4 字节, 借用心跳帧的帧头与长度, 不是心跳回执):
+ *     [0] 0x00                     端口/预留
+ *     [1] 0xA5                     帧标识
+ *     [2] 消音按钮  0=正常, 1=按下   ← DI0 切断开关(cut)
+ *     [3] 断接卡    0=正常, 1=断开报警 ← DI1 断接开关(break)
+ *
+ * 与上位机心跳的关系:
+ *   上位机心跳 (00 A5 00 <全局报警>) 5s 一次, 本帧主机自己按 1s 节奏发,
+ *   两者方向相反、彼此独立 —— 本帧不因"收到了心跳"才发, 也不清心跳计数.
+ *
+ * 取值来源:
+ *   s_io_cut_switch / s_io_break_switch, 与刚参与完真值表判决的是同一组值.
+ *   IO 模块读不到时, master_read_io_module_di() 在超时后会把它们强制成 0,
+ *   所以本帧报的是"正常" —— 与现有"DI 超时清报警"的策略保持一致
+ *   (现场要让 IO 模块失联时按断开报警上报, 请改那里, 别只改本帧).
+ *
+ * 入队:
+ *   走控制槽 (槽位 UART_PORT_COUNT = 6), 与申请配置帧/日志帧共用.
+ *   覆盖式槽位, 发送任务 10ms 就把数据取走, 1Hz 下撞车的概率可以忽略.
+ *   reset_flag 传 0: 数据帧按现有约定不携带看门狗复位码.
+ *   没有 TCP 连接时直接不入队 —— 否则这帧会一直压在槽里, 等重连后才
+ *   被发出去, 上位机收到的是过期状态.
+ */
+static void send_mute_break_status_to_host(void)
+{
+    uint8_t frame[4];
+
+    if ((HAL_GetTick() - s_tcp_status_tick) < RS485_7_TCP_STATUS_PERIOD_MS) {
+        return;
+    }
+    s_tcp_status_tick = HAL_GetTick();
+
+    if (client_is_connected() == 0U) {
+        return;
+    }
+
+    frame[0] = 0x00U;
+    frame[1] = 0xA5U;
+    frame[2] = (s_io_cut_switch   != 0U) ? 1U : 0U;   /* 消音按钮按下 */
+    frame[3] = (s_io_break_switch != 0U) ? 1U : 0U;   /* 断接卡断开报警 */
+
+    client_add_to_tcp_send_buf(frame, (uint16_t)sizeof(frame),
+                               0U, (uint8_t)UART_PORT_COUNT);
+}
+
+/**
  * @brief  写入IO联网模块DO状态 (FC 05, 地址4, DO0-DO2)
  * @note   逐线圈写入, 失败不重试 (下轮循环自动重写)
  */
@@ -1188,6 +1285,11 @@ static void rs485_7_task_handler(void *pvParameters)
          * 过 DI"就被判成超时 (此时 cut/break 本来也是初值 0, 判不判都一样). */
         s_io_last_ok_tick   = HAL_GetTick();
 
+        /* TCP 状态帧计时起点: 从这里打点, 第一帧在 1s 后才发.
+         * 不取 0 —— 否则进循环第一轮就"到点", 可能和连接建立时刚入队的
+         * 申请配置帧撞同一个控制槽. */
+        s_tcp_status_tick   = HAL_GetTick();
+
         /* ---- 主机任务循环 ---- */
         while (1) {
             /* 步骤1: 更新本板报警 */
@@ -1204,6 +1306,12 @@ static void rs485_7_task_handler(void *pvParameters)
 
             /* 步骤6: 写入IO模块DO (FC 05, 地址4) */
             master_write_io_module_do();
+
+            /* 步骤6.2: 约 1s 一次上报 消音按钮/断接卡 状态 (00 A5 cut break).
+             * 放在 DO 写入之后, 与真值表判决用的是同一轮的 cut/break;
+             * 限流在函数内部, 主循环 500ms 一轮, 实际约 1~1.5s 一帧
+             * (每轮还要跑 FC03/FC02/FC05, 轮长会随 IO 模块响应变长). */
+            send_mute_break_status_to_host();
 
             /* 步骤6.5: 写完 DO 立刻把串口7全部状态推给上位机
              * (UDP → 192.168.1.88:50000, 变长帧).
@@ -1235,8 +1343,9 @@ static void rs485_7_task_handler(void *pvParameters)
              *   L 在跳             → 本板报警在跳 (link_mask 或 KGL 位)
              *   三者都不跳但仍切换 → IO模块通信间歇失败, 是模块自身
              *                        通信中断保持/置位在驱动输出 */
-            dbg_net_printf("[RS485-7] L=%u R=%u cut=%u brk=%u -> buz=%u light=%u work=%u fail=%u\r\n",
+            dbg_net_printf("[RS485-7] L=%u R=%u H=%u cut=%u brk=%u -> buz=%u light=%u work=%u fail=%u\r\n",
                            s_local_board_alarm, s_remote_board_alarm,
+                           s_host_alarm,
                            s_io_cut_switch, s_io_break_switch,
                            s_buzzer, s_alarm_light, s_work_light,
                            s_io_comm_fail_cnt);

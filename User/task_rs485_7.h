@@ -14,6 +14,7 @@
  *    - FC 02 读取IO联网模块 DI0(切断开关)/DI1(断接开关) (地址4)
  *    - 根据报警真值表计算 蜂鸣器/报警灯/工作灯 状态
  *    - FC 05 写入IO联网模块 DO0(工作灯)/DO1(蜂鸣器)/DO2(报警灯)
+ *    - 约 1s 一次向上位机上报 消音按钮/断接卡 状态 (00 A5 cut break)
  *
  *  从机模式:
  *    - FC 03/04 暴露本板报警状态给主机查询 (地址1)
@@ -43,6 +44,7 @@ extern uint8_t g_rs485_7_io_break;       /* 断接开关状态 (仅主机有效)
 extern uint8_t g_rs485_7_work_light;     /* 工作灯状态 (仅主机有效)     */
 extern uint8_t g_rs485_7_buzzer;         /* 蜂鸣器状态 (仅主机有效)     */
 extern uint8_t g_rs485_7_alarm_light;    /* 报警灯状态 (仅主机有效)     */
+extern uint8_t g_rs485_7_host_alarm;     /* 上位机心跳下发的全局报警参数 */
 
 /* ---- 状态日志 UDP 上报开关 (主/从机模式都有效, 运行期可改) ----
  * 1 = 把串口7全部状态以变长帧发到 192.168.1.88:50000
@@ -55,5 +57,13 @@ extern volatile uint8_t g_rs485_7_log_udp_enable;
 
 /* ---- 函数声明 ---- */
 void rs485_7_task_create(void);
+
+/**
+ * @brief  上位机心跳下发的全局报警参数 (由 client.c 收到心跳后调用)
+ * @param  host_alarm  0=无报警, 1=有报警 (非 0 一律按 1 处理)
+ * @note   只记录参数, 不区分主/从机模式 —— 是否参与判决由主机模式的
+ *         真值表决定, 从机模式照旧不驱动 IO.
+ */
+void rs485_7_set_host_alarm(uint8_t host_alarm);
 
 #endif /* __TASK_RS485_7_H */

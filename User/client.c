@@ -26,6 +26,7 @@
 #include "client.h"
 #include "bsp_rs485.h"
 #include "bsp_eeprom.h"
+#include "task_rs485_7.h"   /* 心跳末字节 → 串口7 报警真值表 */
 #include "debug.h"
 #include "./sdram/bsp_sdram.h"
 
@@ -118,7 +119,15 @@
 #define NET_CMD_RESET_MAGIC2           0x00
 #define NET_CMD_HEARTBEAT_MAGIC0       0xA5
 #define NET_CMD_HEARTBEAT_MAGIC1       0x00
-#define NET_CMD_HEARTBEAT_MAGIC2       0x00
+/*
+ * 心跳帧最后一个字节 = 上位机汇总的全局报警:
+ *   00 A5 00 00 = 无报警
+ *   00 A5 00 01 = 有报警 (任一柜子的模块离线 / 开关量异常)
+ * 原来这里还有一个 "末字节恒为 0" 的 MAGIC2 宏并参与匹配 —— 报警时
+ * 心跳就匹配不上, heartbeat 不清零, 60s 后看门狗复位(码27).
+ * 现在末字节改为报警参数, 只按掩码取位, 不参与匹配.
+ */
+#define NET_CMD_HEARTBEAT_ALARM_MASK   0x01
 
 /* ---- EEPROM 地址布局 (MODE_8_BIT, 即块号) ---- */
 /* AT24C02: 2Kbit = 256Byte                               */
@@ -482,7 +491,7 @@ static void client_save_curve_to_eeprom(void)
 /*   [0xA1,0x2C,0x01] — 配置下发 (含 EEPROM 持久化)                       */
 /*   [0xA3,0x04,0x00] — 校时命令                                         */
 /*   [0xA2,0x00,0x00] — 软复位 / 看门狗复位                               */
-/*   [0xA5,0x00,0x00] — 心跳应答                                          */
+/*   [0xA5,0x00,报警]  — 心跳 (末字节=上位机汇总的全局报警)              */
 /*======================================================================*/
 static void client_handle_rx(const uint8_t *buf, uint16_t len)
 {
@@ -613,14 +622,21 @@ static void client_handle_rx(const uint8_t *buf, uint16_t len)
         WTD_RESET = 2U;   /* 看门狗复位码: 2 = 上位机软复位命令 */
     }
     /*==================================================================*/
-    /*  心跳应答: [0x00, 0xA5, 0x00, 0x00]                                */
-    /*  收到后清零心跳计数器, 防止因心跳超时而复位                           */
+    /*  心跳: [0x00, 0xA5, 0x00, 报警]                                    */
+    /*  报警字节: 0=无报警, 1=有报警 (上位机汇总所有柜子后的结果)            */
+    /*                                                                   */
+    /*  收到后:                                                           */
+    /*    1. 清零心跳计数器, 防止因心跳超时而复位 (码 27)                   */
+    /*    2. 把报警字节交给串口7, 由主机模式并入报警真值表的 alarm 项        */
+    /*                                                                   */
+    /*  ⚠ 只剩 buf[2] 参与匹配, buf[3] 是参数. 若要再要求 buf[3]==0,     */
+    /*    报警时匹配失败 → heartbeat 不清零 → 60s 后整机复位, 不要改回去.   */
     /*==================================================================*/
     else if ((buf[1] == NET_CMD_HEARTBEAT_MAGIC0) &&
-             (buf[2] == NET_CMD_HEARTBEAT_MAGIC1) &&
-             (buf[3] == NET_CMD_HEARTBEAT_MAGIC2)) {
+             (buf[2] == NET_CMD_HEARTBEAT_MAGIC1)) {
         heartbeat = 0U;
-        
+
+        rs485_7_set_host_alarm((uint8_t)(buf[3] & NET_CMD_HEARTBEAT_ALARM_MASK));
     }
 }
 
