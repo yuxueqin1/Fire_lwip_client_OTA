@@ -40,12 +40,21 @@ static void GPIO_CLK_Init(void);
 static void WDI_GPIO_Init(void);
 static void Startup_LED_Running(void);
 
+/* ---- 调试件: SDRAM 曲线数据区自检 ----
+ * 换片 W9825G6KH 后曾用它定位到 A0/A2/A10/BA0/BA1 五根地址线虚焊, 重焊后已通过。
+ * 现默认关闭 (#if 0), 代码保留以备现场排查。复测时:
+ *   1) bsp_debug_usart.h 里 DEBUG_UART_ENABLE 置 1 (否则 printf 全静默)
+ *   2) 这里改成 #if 1
+ *   3) BSP_Init 里恢复 SDRAM_CurveArea_Test(); 的调用
+ */
+#if 0
+
 /*
  * ===========================================================================
  *  SDRAM 曲线数据区诊断测试 (临时 — 测试通过后即可删除)
  * ===========================================================================
  * 测试 SDRAM 中 QX 曲线数据区的读写完整性。
- * IS42S16160J-6TLI: 32MB (4M×16×4banks), 13 row bits, 9 col bits
+ * W9825G6KH-6I (原 IS42S16160J-6TLI): 32MB (4M×16×4banks), 13 row bits, 9 col bits
  *
  * 测试 5 个不同地址区域, 每个区域用 3 种 bit 模式遍历:
  *   [1] 0xAAAA (偶数位=1, 奇数位=0) → 检测相邻 bit 短路
@@ -96,8 +105,56 @@ static uint8_t SDRAM_CurveArea_Test(void)
 
     printf("\n");
     printf("========================================\n");
-    printf("  SDRAM 32MB (IS42S16160J) Diagnostic\n");
+    printf("  SDRAM 32MB (W9825G6KH-6I) Diagnostic\n");
+    printf("  mode: burst=1, CL=3, SDCLK=HCLK/2=90MHz\n");
     printf("========================================\n");
+
+    /* ------------------------------------------------------------------
+     * 地址线逐位隔离测试 (Address-line isolation)
+     *
+     *   对半字地址 bit0..23 每一位单独测:
+     *     写 0xA000 到 BASE, 写 (0xB000|k) 到 BASE + (1<<k)*2, 再读回 BASE。
+     *   若 bit k 没有真正接到芯片 (悬空/被固定/短路), 这两个地址会落到
+     *   同一物理单元, 后写的 0xB000|k 覆盖先写的, BASE 读回 0xB0xx 而不是
+     *   0xA000 —— 直接点名是哪一位坏了, 不需要靠地址图案去反推。
+     *
+     *   每次写读之间隔着 printf (串口 115200, 数百 us), 访问是完全离散、
+     *   非连续的, 所以:
+     *     - 本测试 FAIL  → 地址线本身的问题 (硬件/连接), 与突发、时序无关
+     *     - 本测试 PASS 而下面的 Zone 测试 FAIL → 突发/时序/信号完整性问题
+     *
+     *   BASE 选 0xC0200000: 在曲线区(0xC0006000..0xC00BA000)和曲线 FIFO
+     *   (0xC00C0000) 之外的未用区, 不会破坏业务数据, 也无需备份。
+     * ------------------------------------------------------------------ */
+    {
+        const uint32_t abase = 0xC0200000UL;
+        uint16_t v0;
+        uint16_t v1;
+        uint8_t  bad = 0U;
+
+        printf("\n[Address-line test] base=0x%08lX, halfword bit0..23\n",
+               (unsigned long)abase);
+
+        for (i = 0U; i < 24U; i++) {
+            uint32_t off = (uint32_t)((1UL << i) * 2UL);
+
+            *(__IO uint16_t *)(abase)           = 0xA000U;
+            *(__IO uint16_t *)(abase + off)     = (uint16_t)(0xB000U | i);
+            v0 = *(__IO uint16_t *)(abase);
+            v1 = *(__IO uint16_t *)(abase + off);
+
+            if ((v0 != 0xA000U) || (v1 != (uint16_t)(0xB000U | i))) {
+                bad = 1U;
+                all_pass = 0U;
+                printf("  bit%2lu BAD: base=%04X(exp A000)  +2^%lu=%04X(exp %04X)\n",
+                       (unsigned long)i, v0,
+                       (unsigned long)i, v1, (unsigned)(0xB000U | i));
+            }
+        }
+        if (!bad) {
+            printf("  all 24 address bits independently addressable\n");
+        }
+    }
 
     for (region = 0U; region < SDRAM_TEST_ADDR_COUNT; region++) {
         addr = test_addrs[region];
@@ -152,16 +209,74 @@ static uint8_t SDRAM_CurveArea_Test(void)
         for (i = 0U; i < (SDRAM_TEST_REGION_SIZE / 2U); i++) {
             test_buf[i] = *(__IO uint16_t *)(addr + i * 2U);
         }
-        for (i = 0U; i < (SDRAM_TEST_REGION_SIZE / 2U); i++) {
-            if (test_buf[i] != (uint16_t)(i & 0xFFFFU)) {
-                printf("  [FAIL] addr @ +0x%04lX: exp 0x%04lX, got 0x%04X\n",
-                       (unsigned long)(i * 2U), (unsigned long)(i & 0xFFFFU), test_buf[i]);
+        {
+            uint32_t mism = 0U;
+            uint32_t shown = 0U;
+
+            for (i = 0U; i < (SDRAM_TEST_REGION_SIZE / 2U); i++) {
+                if (test_buf[i] != (uint16_t)(i & 0xFFFFU)) {
+                    mism++;
+                    if (shown < 8U) {
+                        printf("  [FAIL] idx %lu @ +0x%04lX: exp 0x%04lX, got 0x%04X\n",
+                               (unsigned long)i, (unsigned long)(i * 2U),
+                               (unsigned long)(i & 0xFFFFU), test_buf[i]);
+                        shown++;
+                    }
+                }
+            }
+            if (mism != 0U) {
                 all_pass = 0U;
-                goto restore;
+                printf("  [INFO] 16-bit addr pattern mismatches: %lu / %u\n",
+                       (unsigned long)mism, (unsigned int)(SDRAM_TEST_REGION_SIZE / 2U));
+                printf("  [INFO] rd16[0..15]:");
+                for (i = 0U; i < 16U; i++) {
+                    printf(" %04X", test_buf[i]);
+                }
+                printf("\n");
+            } else {
+                printf("  [PASS] address pattern — %u bytes OK\n",
+                       (unsigned int)SDRAM_TEST_REGION_SIZE);
             }
         }
-        printf("  [PASS] address pattern — %u bytes OK\n",
-               (unsigned int)SDRAM_TEST_REGION_SIZE);
+
+        /* test 4: 32-bit address-as-data (应用层 memcpy 可能用字访问) */
+        {
+            uint32_t mism = 0U;
+            uint32_t shown = 0U;
+            uint32_t v;
+
+            for (i = 0U; i < (SDRAM_TEST_REGION_SIZE / 4U); i++) {
+                *(__IO uint32_t *)(addr + i * 4U) = 0xA5A50000U | i;
+            }
+            printf("  [INFO] rd32[0..7]:");
+            for (i = 0U; i < 8U; i++) {
+                printf(" %08lX",
+                       (unsigned long)*(__IO uint32_t *)(addr + i * 4U));
+            }
+            printf("\n");
+            for (i = 0U; i < (SDRAM_TEST_REGION_SIZE / 4U); i++) {
+                v = *(__IO uint32_t *)(addr + i * 4U);
+                if (v != (0xA5A50000U | i)) {
+                    mism++;
+                    if (shown < 8U) {
+                        printf("  [FAIL] w32 idx %lu @ +0x%04lX: exp 0x%08lX got 0x%08lX\n",
+                               (unsigned long)i, (unsigned long)(i * 4U),
+                               (unsigned long)(0xA5A50000U | i),
+                               (unsigned long)v);
+                        shown++;
+                    }
+                }
+            }
+            if (mism != 0U) {
+                all_pass = 0U;
+                printf("  [INFO] 32-bit pattern mismatches: %lu / %u\n",
+                       (unsigned long)mism,
+                       (unsigned int)(SDRAM_TEST_REGION_SIZE / 4U));
+            } else {
+                printf("  [PASS] 32-bit address pattern — %u bytes OK\n",
+                       (unsigned int)SDRAM_TEST_REGION_SIZE);
+            }
+        }
 
 restore:
         /* 恢复原数据 */
@@ -182,7 +297,7 @@ restore:
      * LED 信号 (不依赖串口即可观察结果):
      *   LED_485_1-5: 区域 A-E 测试时短暂亮, 通过后熄灭
      *   通过   → LED_485_6 快闪 3 次, 然后全部熄灭继续启动
-     *   失败   → LED_485_6 持续慢闪 (0.3s 周期), 板子不继续启动
+     *   失败   → LED_485_6 慢闪 10 次, 然后继续启动 (保住 OTA 通道)
      */
     if (all_pass) {
         uint8_t blink;
@@ -193,7 +308,11 @@ restore:
             HAL_Delay(500U);
         }
     } else {
-        while (1U) {
+        uint8_t blink;
+        /* 失败不再死等: 闪 10 次后继续启动。
+         * while(1) 会把 OTA 任务一起卡死, 板子只能靠 SWD 救;
+         * 自检失败时更需要保住 OTA 通道, 便于反复升级验证。 */
+        for (blink = 0U; blink < 10U; blink++) {
             LED_485_6_ON;
             HAL_Delay(150U);
             LED_485_6_OFF;
@@ -203,6 +322,8 @@ restore:
 
     return all_pass;
 }
+
+#endif /* 0 —— SDRAM 曲线数据区自检(调试件) */
 
 /*
  * ===========================================================================
@@ -489,18 +610,22 @@ void BSP_Init(void)
 	/* ��ʼ��RGB�ʵ� */ 
   LED_GPIO_Config(); 
   Startup_LED_Running();
-  SDRAM_Init();
-  /* ---- 临时: SDRAM 曲线数据区诊断测试 (通过后可删除) ---- */
-//   SDRAM_CurveArea_Test();
-  EEPROM_Init();    /* AT24C64D I2C EEPROM init (PB5=WP, PB6=SCL, PB7=SDA) */
-  /* ---- 临时: EEPROM AT24C64D 诊断测试 (通过后可删除) ---- */
-//   EEPROM_Test();
-  /* 调试串口: USART6, PC6=TX / PC7=RX / PC8=DE, 115200 8-N-1, 用于 printf 输出。
+  /* 调试串口必须放在 SDRAM 自检之前初始化。
+   * 否则自检里的 printf 是静默的 —— UartHandle 还没初始化,
+   * HAL_UART_Transmit 见到 gState != READY 会直接返回 HAL_BUSY。
    * ⚠ 它与 RS485 第5路共用同一个 USART6, 发布版必须关闭 —— 详见
    *   bsp_debug_usart.h 里 DEBUG_UART_ENABLE 的说明。 */
 #if DEBUG_UART_ENABLE
   DEBUG_USART_Config();
 #endif
+  SDRAM_Init();
+  /* ---- 调试件已关闭: SDRAM 曲线数据区自检 ----
+   * 换片后靠它定位到 A0/A2/A10/BA0/BA1 虚焊; 重焊后自检通过, 发布版不再运行。
+   * 复测方法见本文件 SDRAM_CurveArea_Test 定义上方的说明。 */
+//   SDRAM_CurveArea_Test();
+  EEPROM_Init();    /* AT24C64D I2C EEPROM init (PB5=WP, PB6=SCL, PB7=SDA) */
+  /* ---- 临时: EEPROM AT24C64D 诊断测试 (通过后可删除) ---- */
+//   EEPROM_Test();
   DIP_SWITCH_Config();
   WDI_GPIO_Init();
   WatchDog_Clear();

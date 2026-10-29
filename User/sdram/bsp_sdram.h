@@ -6,7 +6,8 @@
 
 
 
-#define IS42S16160J_SIZE 0x2000000  // 4M*16bits*4banks = 0x2000000 (32MB)
+/* 256Mb SDRAM (W9825G6KH-6I, 原 IS42S16160J-6TLI): 4M*16bits*4banks = 0x2000000 (32MB) */
+#define SDRAM_SIZE_BYTES 0x2000000
 
 
 /*SDRAM ��bankѡ��*/  
