@@ -54,7 +54,7 @@ static void Startup_LED_Running(void);
  *
  * 测试范围 (覆盖 32MB 地址空间的关键位):
  *   区域 A: Bank0, Row 0      (0xC0000000) — 低地址基准
- *   区域 B: Bank0, Row 20     (0xC0005000) — QX 曲线数据区基址
+ *   区域 B: Bank0, Row 24     (0xC0006000) — QX 曲线数据区基址
  *   区域 C: Bank0, Row 4096   (0xC0800000) — 验证 A12 行地址线
  *   区域 D: Bank1, Row 0      (0xC0808000) — 验证 Bank 选择 (BA0)
  *   区域 E: Bank2, Row 0      (0xC1000000) — 验证 Bank 选择 (BA1)
@@ -74,14 +74,14 @@ static uint8_t SDRAM_CurveArea_Test(void)
 {
     const uint32_t test_addrs[SDRAM_TEST_ADDR_COUNT] = {
         0xC0000000U,  /* A: Bank0 Row0      — 低地址基准 */
-        0xC0005000U,  /* B: Bank0 Row20     — QX 基址 */
+        0xC0006000U,  /* B: Bank0 Row24     — QX 基址 */
         0xC0800000U,  /* C: Bank0 Row4096   — 验证 A12 行地址线 */
         0xC0808000U,  /* D: Bank1 Row0      — 验证 BA0 bank 选择 */
         0xC1000000U,  /* E: Bank2 Row0      — 验证 BA1 bank 选择 */
     };
     const char *region_names[SDRAM_TEST_ADDR_COUNT] = {
         "Bank0 Row0",
-        "Bank0 Row20 (QX)",
+        "Bank0 Row24 (QX)",
         "Bank0 Row4096 (A12)",
         "Bank1 Row0 (BA0)",
         "Bank2 Row0 (BA1)",

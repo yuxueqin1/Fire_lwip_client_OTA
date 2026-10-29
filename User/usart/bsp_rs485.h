@@ -100,12 +100,15 @@ typedef struct {
 
 /* SDRAM curve buffer layout */
 /* Realtime data (SSZ): port_idx * 0x1000 bytes from SDRAM_BASE_ADDR */
+/*   6 路 × 0x1000 = 0x6000, 占 0xC0000000 ~ 0xC0005FFF                     */
 /* Curve data (QX):    per port, per module 0x1000 bytes blocks */
+/*   基址必须从 SSZ 区之后开始 (0x6000). 原来写 0x5000 时, port5 的        */
+/*   实时缓冲 (0xC0005000) 和 port0/module0 的曲线区完全重叠.              */
 
 #define SDRAM_BASE_ADDR             SDRAM_BANK_ADDR
 #define SDRAM_SSZ_BASE              SDRAM_BASE_ADDR
 #define SDRAM_SSZ_SIZE_PER_PORT     0x1000U
-#define SDRAM_QX_BASE               (SDRAM_BASE_ADDR + 0x5000U)
+#define SDRAM_QX_BASE               (SDRAM_BASE_ADDR + 0x6000U)
 #define SDRAM_QX_SIZE_PER_MODULE    0x1000U
 #define SDRAM_QX_BRANCH_SIZE        0x400U
 
