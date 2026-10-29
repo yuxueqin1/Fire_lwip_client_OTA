@@ -22,6 +22,8 @@
  *********************************************************************
  */
 
+#include <string.h>
+
 #include "bsp_rs485.h"
 #include "./sdram/bsp_sdram.h"
 #include "bsp_eeprom.h"
@@ -253,6 +255,15 @@ static const UART_ModuleProfile_t uart_module_profiles[] = {
     {FLFXG_DC_ZZJ6_HIGH,  26, 24,   0,     1,      52,      65,      63,      55,       57,       165,     2},
     /* S700K_C_HIGH: 高频四线制交流道岔, 44 个寄存器 (88 字节实时值), 4 分支 */
     {FLFXG_S700K_C_HIGH,  44, 42,   0,     1,      88,     100,      98,      90,       92,       300,     4},
+    /* DCCJ_ZK4: ZK4 转辙机, 29 个寄存器 (58B 实时值), 1 分支, 有 KGL 判决.
+     * 应答无 byte_count: [地址][03][reg0..28][FramFlag][FramNum][时间H/L][Datalen][100点]
+     *   → realtime 58B 从 resp[2] 起; FramFlag=reg29 → 2+29*2=60.
+     * 与 AC/DC 道岔盒的差别:
+     *   - has_alarm=1: reg1 = KGL (bit0~5 ↔ KEY1~KEY6), 需要报警判决;
+     *   - curve_direction_offset=0: 手册没有转动方向字, 0 是哨兵,
+     *     上传帧也不带方向字 (N+17), 采集盒数据原样组帧;
+     *   - 曲线类型走 else 分支填 5 (直流), 见 uart_handle_curve_*_frame. */
+    {FLFXG_DCCJ_ZK4,      29, 27,   1,     1,      58,      70,      68,      60,       62,       0,       1},
     /* ---- 防雷分线柜模块 ---- */
     /* Axle Counter: 计轴采集传感器, 10 寄存器(20B), 带报警(KGL开关量), 非标准Modbus */
     {FLFXG_AXLE_COUNTER,       10, 0,    1,     0,      20,      0,       0,       0,        0,       0,       0},
@@ -272,7 +283,7 @@ static const UART_ModuleProfile_t uart_module_profiles[] = {
 /*======================================================================*/
 /*  四、SDRAM 辅助函数                                                    */
 /*                                                                       */
-/*  SDRAM 布局 (IS42S16160J-6TLI, 32MB, 基址 0xC0000000):                */
+/*  SDRAM 布局 (W9825G6KH-6I, 32MB, 基址 0xC0000000):                     */
 /*                                                                       */
 /*  实时值区域 (SSZ):                                                     */
 /*    基址: SDRAM_BASE_ADDR (0xC0000000)                                  */
@@ -282,9 +293,13 @@ static const UART_ModuleProfile_t uart_module_profiles[] = {
 /*  曲线缓存区域 (QX):                                                    */
 /*    基址: SDRAM_BASE_ADDR + 0x6000 (0xC0006000)                         */
 /*          (SSZ 6 路占满 0x0000~0x5FFF, QX 必须从其后的 0x6000 开始)      */
-/*    每端口 0x1E000 字节, 每模块 0x1000 字节 (4KB)                        */
-/*    每分支 0x400 字节 (1KB)                                             */
+/*    每端口 0x1E000 字节, 每模块 0x2400 字节 (9KB, 容 ZK4 的 8008B)       */
+/*    每分支 = 模块槽 / 分支数 (4 分支=0x900, 2 分支=0x1200, 1 分支=0x2400)*/
 /*    Port0 曲线: 0xC0006000, Port1 曲线: 0xC0024000, ...                */
+/*    Port5 曲线: 0xC009C000, 最后一个模块结束于 0xC00B9400               */
+/*                                                                       */
+/*  曲线上传组帧缓冲 (TX):                                                */
+/*    基址: SDRAM_BASE_ADDR + 0xE3000, 每端口 0x2200 字节 (见 .h)         */
 /*======================================================================*/
 
 /**
@@ -308,6 +323,18 @@ void *uart_qx_ptr(uint8_t port_idx, uint8_t module_idx)
     return (void *)(SDRAM_QX_BASE
                     + (uint32_t)port_idx * 0x1E000U
                     + (uint32_t)module_idx * SDRAM_QX_SIZE_PER_MODULE);
+}
+
+/**
+ * @brief  获取指定端口的曲线上传组帧缓冲 (SDRAM, 每端口一块)
+ * @param  port_idx  端口索引 (0-5)
+ * @return SDRAM 地址指针
+ * @warning 只在串口任务上下文使用. 组好的帧交给
+ *          client_add_curve_to_tcp_send_buf() 后即可复用, 那边会拷进 FIFO.
+ */
+void *uart_curve_tx_ptr(uint8_t port_idx)
+{
+    return (void *)(SDRAM_CURVE_TX_BASE + (uint32_t)port_idx * SDRAM_CURVE_TX_SIZE);
 }
 
 
@@ -1076,10 +1103,55 @@ uint8_t uart_custom_send_adjust_time(uint8_t port_idx, uint8_t com_port,
 /*    0x55 — 中间曲线帧: 包含一段曲线数据, 缓存到 SDRAM                   */
 /*    0xFF — 结束曲线帧: 包含最后一段曲线数据, 缓存后统一打包上传          */
 /*                                                                       */
-/*  曲线存储格式 (SDRAM QX 区域, 每分支 0x400 字节):                      */
+/*  曲线存储格式 (SDRAM QX 区域, 每分支 = 模块槽 / 分支数):               */
 /*    [0-5]:   Flash_time 头部 (地址 + 分支 + 年月日时分秒)               */
 /*    [6+...]: 曲线数据点 (每点 2 字节, 大端序)                            */
+/*    [末尾]:  转动方向字 2 字节 (仅 dir_off!=0 的模块; 无方向字的不占位)   */
 /*======================================================================*/
+
+/**
+ * @brief  本模块每条曲线分支在 SDRAM 中占用的字节数
+ * @note   原来所有模块都按固定 0x400 排布 —— 4 分支正好塞进 0x1000 的模块槽,
+ *         但 ZK4 只有 1 分支、单组曲线 8000B, 0x400 根本装不下.
+ *         改成"模块槽 / 分支数"后 (槽 = 0x2400):
+ *           4 分支 → 0x900   (比以前 0x400 更宽松, 每分支可用 0x8F8 = 2296B)
+ *           2 分支 → 0x1200
+ *           1 分支 → 0x2400  (ZK4: 8000B 数据 + 6B 头 = 8006B ✓)
+ *         4 分支的 SDRAM 内部偏移与旧版不同了, 但写入和上传都走同一个 stride,
+ *         对外帧格式不变, 现有模块行为不受影响.
+ *         分支内部布局: [6B 时间戳头][数据][2B 方向字(仅 dir_off!=0)],
+ *         故可用数据 = stride - 6 (- 2 有方向字时).
+ * @param  profile  模块描述表
+ * @return 分支步长 (字节)
+ */
+static uint16_t uart_curve_branch_stride(const UART_ModuleProfile_t *profile)
+{
+    uint8_t branches = profile->curve_branch_count;
+
+    if (branches == 0U) {
+        return SDRAM_QX_SIZE_PER_MODULE;
+    }
+    return (uint16_t)(SDRAM_QX_SIZE_PER_MODULE / branches);
+}
+
+/**
+ * @brief  本模块单分支最多能缓存的曲线字节数
+ * @note   取"分支缓冲剩余空间"和"上传帧缓冲能装下"两者中较小的一个:
+ *         - 分支内 6B 头 + 方向字(有 2B / 无 0B), 数据上限 = stride - 6 - tail;
+ *         - 上传帧 = 数据 + 17B (+2B 方向字), 不能超过 SDRAM_CURVE_TX_SIZE.
+ *         ZK4 (无方向字): min(0x2400-6=9210, 0x2200-17=8687) = 8687 ≥ 8000 ✓
+ * @param  profile  模块描述表
+ * @return 本分支曲线数据上限 (字节)
+ */
+static uint16_t uart_curve_max_data(const UART_ModuleProfile_t *profile)
+{
+    uint16_t overhead  = (profile->curve_direction_offset != 0U) ? 8U : 6U;
+    uint16_t by_branch = (uint16_t)(uart_curve_branch_stride(profile) - overhead);
+    uint16_t by_frame  = (uint16_t)(SDRAM_CURVE_TX_SIZE - 17U
+                                    - ((profile->curve_direction_offset != 0U) ? 2U : 0U));
+
+    return (by_branch < by_frame) ? by_branch : by_frame;
+}
 
 /**
  * @brief  处理普通帧 (flag == 0x00)
@@ -1132,6 +1204,8 @@ void uart_handle_curve_continue_frame(uint8_t port_idx, uint8_t module_idx,
 {
     uint16_t weibo_temp;
     uint16_t *qx = uart_qx_ptr(port_idx, module_idx);
+    uint16_t stride = uart_curve_branch_stride(profile);
+    uint16_t max_data = uart_curve_max_data(profile);
     uint8_t  n;
     const uint8_t *resp;  /* 响应数据起始 = ser_buf + 11 (跳过 TCP 帧头) */
 
@@ -1170,8 +1244,7 @@ void uart_handle_curve_continue_frame(uint8_t port_idx, uint8_t module_idx,
                 flash_time[0] = BoardCfgTab[port_idx].SlaveModuelAddress[module_idx] + n;
             }
             /* 写入 6 字节时间戳头部到 SDRAM 对应分支区域 */
-            memcpy((uint8_t *)(qx + n * (SDRAM_QX_BRANCH_SIZE / 2U)),
-                   flash_time, 6);
+            memcpy((uint8_t *)(qx + n * (stride / 2U)), flash_time, 6);
         }
     }
 
@@ -1179,9 +1252,20 @@ void uart_handle_curve_continue_frame(uint8_t port_idx, uint8_t module_idx,
     weibo_temp = (uint16_t)(((uint16_t)resp[profile->curve_len_offset] << 8)
                            | (uint16_t)resp[profile->curve_len_offset + 1U]) * 2U;
 
+    /* 防越界: 本分支剩余空间不足时截断本帧. ZK4 满组 40×200=8000B 不会触发;
+     * 触发说明传感器发了超出预期的帧数, 宁可丢尾部也不能踩下一台模块的槽. */
+    if (Weibo_number[port_idx][module_idx] < max_data) {
+        uint16_t room = (uint16_t)(max_data - Weibo_number[port_idx][module_idx]);
+        if (weibo_temp > room) {
+            weibo_temp = room;
+        }
+    } else {
+        weibo_temp = 0U;
+    }
+
     /* 将各分支曲线数据写入 SDRAM (追加到已有数据之后) */
     for (n = 0; n < profile->curve_branch_count; n++) {
-        memcpy((uint8_t *)(qx + n * (SDRAM_QX_BRANCH_SIZE / 2U)
+        memcpy((uint8_t *)(qx + n * (stride / 2U)
                            + 3U + Weibo_number[port_idx][module_idx] / 2U),
                &resp[profile->curve_data_offset + n * 50U],
                weibo_temp);
@@ -1194,9 +1278,13 @@ void uart_handle_curve_continue_frame(uint8_t port_idx, uint8_t module_idx,
 /**
  * @brief  处理结束曲线帧 (flag == 0xFF)
  * @note   1. 缓存最后一段曲线数据到 SDRAM (同 continue 帧逻辑)
- *         2. 拷贝转动方向字 (direction word) 到最后一个分支的数据末尾
- *         3. 将各分支的完整曲线数据打包成帧, 通过 TCP 上传
- *         4. 曲线帧格式: 帧头(11) + 曲线数据(N+6) + 方向字(2) = N+19 字节
+ *         2. 有转动方向字的模块 (dir_off!=0), 把方向字追加到最后一个分支
+ *            的数据末尾; dir_off==0 (如 ZK4) 则完全不碰 —— 采集盒给什么就
+ *            原样组帧上传, 不补占位字节
+ *         3. 在每端口的 SDRAM 组帧缓冲里打包各分支曲线, 通过 TCP 上传
+ *            (不能用 SerialDataBuf: ZK4 一帧 8019B 超过其 4KB)
+ *         4. 曲线帧格式: 帧头(11) + 曲线数据(N+6) [+ 方向字(2)]
+ *            = N+19 (有方向字) / N+17 (无方向字)
  * @param  port_idx    端口索引
  * @param  module_idx  模块索引
  * @param  profile     模块描述表
@@ -1209,6 +1297,9 @@ void uart_handle_curve_end_frame(uint8_t port_idx, uint8_t module_idx,
 {
     uint16_t weibo_temp;
     uint16_t *qx = uart_qx_ptr(port_idx, module_idx);
+    uint16_t stride = uart_curve_branch_stride(profile);
+    uint16_t max_data = uart_curve_max_data(profile);
+    uint8_t *tx_buf = (uint8_t *)uart_curve_tx_ptr(port_idx);
     uint8_t  n;
     const uint8_t *resp;  /* 响应数据起始 = ser_buf + 11 (跳过 TCP 帧头) */
 
@@ -1251,8 +1342,7 @@ void uart_handle_curve_end_frame(uint8_t port_idx, uint8_t module_idx,
                     (profile->module_type == FLFXG_DC_ZZJ6_HIGH)) {
                     ft[0] = BoardCfgTab[port_idx].SlaveModuelAddress[module_idx] + n;
                 }
-                memcpy((uint8_t *)(qx + n * (SDRAM_QX_BRANCH_SIZE / 2U)),
-                       ft, 6);
+                memcpy((uint8_t *)(qx + n * (stride / 2U)), ft, 6);
             }
         }
 
@@ -1262,8 +1352,19 @@ void uart_handle_curve_end_frame(uint8_t port_idx, uint8_t module_idx,
     /* 曲线长度: 16 位大端序, 单位是点数, 每点 2 字节 */
     weibo_temp = (uint16_t)(((uint16_t)resp[profile->curve_len_offset] << 8)
                            | (uint16_t)resp[profile->curve_len_offset + 1U]) * 2U;
+
+    /* 防越界 (口径同 continue 帧): 满组不会触发, 只兜传感器多发/长度字段异常 */
+    if (Weibo_number[port_idx][module_idx] < max_data) {
+        uint16_t room = (uint16_t)(max_data - Weibo_number[port_idx][module_idx]);
+        if (weibo_temp > room) {
+            weibo_temp = room;
+        }
+    } else {
+        weibo_temp = 0U;
+    }
+
     for (n = 0; n < profile->curve_branch_count; n++) {
-        memcpy((uint8_t *)(qx + n * (SDRAM_QX_BRANCH_SIZE / 2U)
+        memcpy((uint8_t *)(qx + n * (stride / 2U)
                            + 3U + Weibo_number[port_idx][module_idx] / 2U),
                &resp[profile->curve_data_offset + n * 50U],
                weibo_temp);
@@ -1271,13 +1372,16 @@ void uart_handle_curve_end_frame(uint8_t port_idx, uint8_t module_idx,
     Weibo_number[port_idx][module_idx] += weibo_temp;
 
     /*
-     * 拷贝转动方向字:
-     * 从响应帧的 direction_offset 处读取 2 字节,
+     * 拷贝转动方向字: 从响应帧的 direction_offset 处读取 2 字节,
      * 追加到最后一个分支的曲线数据末尾.
+     * direction_offset == 0 是哨兵 = 该模块响应里没有方向字 (ZK4):
+     * 什么都不写、上传帧也不带 —— 采集盒给什么就原样上传, 不补占位字节.
      */
-    memcpy((uint8_t *)(qx + (profile->curve_branch_count - 1U) * (SDRAM_QX_BRANCH_SIZE / 2U)
-                       + 3U + Weibo_number[port_idx][module_idx] / 2U),
-           &resp[profile->curve_direction_offset], 2);
+    if (profile->curve_direction_offset != 0U) {
+        memcpy((uint8_t *)(qx + (profile->curve_branch_count - 1U) * (stride / 2U)
+                           + 3U + Weibo_number[port_idx][module_idx] / 2U),
+               &resp[profile->curve_direction_offset], 2);
+    }
 
     AC_module_infor[port_idx].Points_number[module_idx] =
         Weibo_number[port_idx][module_idx];
@@ -1290,31 +1394,40 @@ void uart_handle_curve_end_frame(uint8_t port_idx, uint8_t module_idx,
         for (n = 0; n < profile->curve_branch_count; n++) {
             uint16_t frame_len;
             uint16_t *src_qx;
+            const uint8_t *dir_src;
+            /* 尾部长: 有方向字 2B, 无方向字 (ZK4) 0B —— 不凭空补字节 */
+            uint16_t tail_len = (profile->curve_direction_offset != 0U) ? 2U : 0U;
 
-            /* 设置帧长度: 曲线数据(N+6) + 方向字(2) + 帧头(11) 中已有的偏移 = N+12 */
-            *((uint16_t *)&ser_buf[5]) = final_weibo + 12U;
-            ser_buf[3] = 0x00;  /* 帧标志: 0x00 = 曲线数据上传帧 */
+            /* 组帧缓冲改用本端口的 SDRAM 块: ZK4 一帧 8019B, 4KB 的
+             * SerialDataBuf 装不下 (会踩到缓冲后面的数据).
+             * 帧头 11B 先从 SerialDataBuf 拷过来, 再改写长度和帧标志. */
+            memcpy(tx_buf, ser_buf, 11U);
+
+            /* 设置帧长度: 4B 模块状态 + 曲线数据(N+6) + 方向字(0/2)
+             * = N+10 / N+12 */
+            *((uint16_t *)&tx_buf[5]) = final_weibo + 10U + tail_len;
+            tx_buf[3] = 0x00;  /* 帧标志: 0x00 = 曲线数据上传帧 */
 
             /* 从 SDRAM 拷贝该分支的完整曲线数据到帧缓冲区 */
-            src_qx = (uint16_t *)((uint8_t *)qx + n * SDRAM_QX_BRANCH_SIZE);
-            memcpy(&ser_buf[11], src_qx, final_weibo + 6U);
+            src_qx = (uint16_t *)((uint8_t *)qx + n * stride);
+            memcpy(&tx_buf[11], src_qx, final_weibo + 6U);
 
-            /* 在曲线数据之后追加转动方向字 */
-            memcpy(&ser_buf[17 + final_weibo],
-                   (uint8_t *)(qx + (profile->curve_branch_count - 1U)
-                               * (SDRAM_QX_BRANCH_SIZE / 2U) + 3U
-                               + final_weibo / 2U),
-                   2);
+            /* 只在模块有方向字时追加 (ZK4 没有, 原样上传) */
+            if (tail_len != 0U) {
+                dir_src = (uint8_t *)(qx + (profile->curve_branch_count - 1U)
+                                      * (stride / 2U) + 3U + final_weibo / 2U);
+                memcpy(&tx_buf[17 + final_weibo], dir_src, 2);
+            }
 
             /* 大端转小端 (曲线数据在 SDRAM 中以大端序存储) */
-            uart_swap16((uint16_t *)&ser_buf[11], (final_weibo + 8U) / 2U);
+            uart_swap16((uint16_t *)&tx_buf[11], (final_weibo + 6U + tail_len) / 2U);
 
             /* 计算总帧长并推入 TCP 发送队列 */
-            frame_len = final_weibo + 19U;
+            frame_len = final_weibo + 17U + tail_len;
             /* reset_flag = 0: 曲线帧是数据帧, 发送失败只该断链重连, 不该整机
              * 复位 (原来是 3 + n*2 的分支号, 一次发送失败就复位, 见 client.c
              * 里 client_add_to_tcp_send_buf() 的 reset_flag 取值约定). */
-            client_add_curve_to_tcp_send_buf(&ser_buf[0], frame_len, 0U);
+            client_add_curve_to_tcp_send_buf(tx_buf, frame_len, 0U);
         }
 
         /* 标记曲线上传完成, 触发日志上报 (由 checkSendLog 处理) */

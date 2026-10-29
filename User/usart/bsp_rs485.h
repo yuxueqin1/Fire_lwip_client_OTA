@@ -100,21 +100,49 @@ typedef struct {
 #define FLFXG_DC3WIRE_ZTM_HIGH      0x54    /* 高频站台门采集 WBTQ802JH-1B3 */
 #define FLFXG_DC3WIRE_ZCL_HIGH      0x55    /* 高频站场联采集 WBTQ402JH-1B3 */
 
+/* 高频 ZK4 转辙机采集盒 WBTD925JH-1B3: 走 0x01 自定义曲线端口,
+ * 与 AC/DC 道岔盒的差别: 应答无 byte_count、reg1 = KGL 开关量 (has_alarm=1)、
+ * 无转动方向字、一组曲线最长 40 帧 × 100 点 × 2B = 8000B */
+#define FLFXG_DCCJ_ZK4              0x56
+
 /* SDRAM curve buffer layout */
 /* Realtime data (SSZ): port_idx * 0x1000 bytes from SDRAM_BASE_ADDR */
-/*   6 路 × 0x1000 = 0x6000, 占 0xC0000000 ~ 0xC0005FFF                     */
-/* Curve data (QX):    per port, per module 0x1000 bytes blocks */
-/*   基址必须从 SSZ 区之后开始 (0x6000). 原来写 0x5000 时, port5 的        */
-/*   实时缓冲 (0xC0005000) 和 port0/module0 的曲线区完全重叠.              */
+/*   6 路 × 0x1000 = 0x6000, 占 0xC0000000 ~ 0xC0005FFF                */
+/* Curve data (QX):    per port 0x1E000 字节, 每模块 SDRAM_QX_SIZE_PER_MODULE */
+/*   基址必须从 SSZ 区之后开始 (0x6000). 原来写 0x5000 时, port5 的     */
+/*   实时缓冲 (0xC0005000) 和 port0/module0 的曲线区完全重叠.           */
+/*                                                                      */
+/* 模块槽 0x2400 (9KB) 的原因: ZK4 一组曲线最长 40 帧 × 100 点 × 2B     */
+/*   = 8000B, 再加 6B 时间戳头 + 2B 方向字 = 8008B, 0x1000 装不下.       */
+/*   每端口最多 UART_MODULE_MAX_COUNT(13) 台: 13 × 0x2400 = 0x1D400      */
+/*   < 0x1E000, 故 QX 基址/端口跨度都不用动. 分支步长按"槽 / 分支数"      */
+/*   计算 (见 uart_curve_branch_stride), 4 分支 = 0x900 (旧版是 0x400).   */
+/*   内部偏移变了但读写同 stride, 对外帧格式不变.                        */
 
 #define SDRAM_BASE_ADDR             SDRAM_BANK_ADDR
 #define SDRAM_SSZ_BASE              SDRAM_BASE_ADDR
 #define SDRAM_SSZ_SIZE_PER_PORT     0x1000U
 #define SDRAM_QX_BASE               (SDRAM_BASE_ADDR + 0x6000U)
-#define SDRAM_QX_SIZE_PER_MODULE    0x1000U
-#define SDRAM_QX_BRANCH_SIZE        0x400U
+#define SDRAM_QX_SIZE_PER_MODULE    0x2400U
+/* 分支步长不再用固定宏: 由 bsp_rs485.c 的 uart_curve_branch_stride() 按
+ * "模块槽 / 分支数" 计算 (4 分支 = 0x900, 2 分支 = 0x1200, 1 分支 = 0x2400). */
 
-#define CURVE_MAX_POINTS            2001
+/* ---- 曲线上传组帧缓冲 (每端口一块, 放在 SDRAM) ----------------------
+ * 为什么单独一块: ZK4 上传帧 = 8000B 曲线 + 19B 帧头/尾部 = 8019B,
+ *   远超内部 SRAM 的 SerialDataBuf(4KB); 而内部 SRAM 只剩约 17KB,
+ *   塞不下 6 路 × 8.7KB.
+ * SDRAM 布局链 (基址 0xC0000000):
+ *   SSZ   0x00000 ~ 0x05FFF   (6 × 0x1000)
+ *   QX    0x06000 ~ 0x0B93FF  (6 × 0x1E000)
+ *   FIFO  0xC0000 ~ 0x0E203F  (16 × 8708B, 见 client.c 的 CURVE_FIFO_*)
+ *   TX    0xE3000 ~ 0x0EFBFF  (6 × 0x2200)  ← 本块
+ * ⚠ 改 QX 的模块槽或 FIFO 的槽长/深度时必须同步挪 TX 基址, 否则会踩 FIFO. */
+#define SDRAM_CURVE_TX_BASE         (SDRAM_BASE_ADDR + 0xE3000U)
+#define SDRAM_CURVE_TX_SIZE         0x2200U
+
+/* 曲线总字节数上限. 注意: 实际比较对象是 Weibo_number, 单位是**字节**
+ * (Datalen 点数 × 2), 不是点数. ZK4 满组 8000B → 取 8001. */
+#define CURVE_MAX_POINTS            8001
 #define CURVE_EEPROM_SIZE           100
 
 /* ---- Curve module info (matches original AC_module_mrammanage) ---- */
@@ -312,6 +340,8 @@ uint16_t uart_custom_exchange(uint8_t port_idx, const uint8_t *tx_buf, uint16_t 
 /* SDRAM curve data helpers */
 void    *uart_ssz_ptr(uint8_t port_idx);
 void    *uart_qx_ptr(uint8_t port_idx, uint8_t module_idx);
+/* 曲线上传组帧缓冲 (每端口 SDRAM_CURVE_TX_SIZE 字节), 只在串口任务上下文用 */
+void    *uart_curve_tx_ptr(uint8_t port_idx);
 
 /* Utility: byte-swap 16-bit array in place (Modbus big-endian -> LE) */
 void     uart_swap16(uint16_t *buf, uint16_t count);

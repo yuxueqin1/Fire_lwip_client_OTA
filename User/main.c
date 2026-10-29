@@ -124,7 +124,7 @@ static void uart_check_port_error_and_arm(UART_PortRuntime_t *runtime);
 /* ---- Complete curve-frame dispatch (called when CRC is valid) ---- */
 static void uart_handle_curve_frame_dispatch(uint8_t port_idx, uint8_t module_idx,
                                              const UART_ModuleProfile_t *profile,
-                                             uint8_t *ser_buf);
+                                             uint8_t *ser_buf, uint16_t rx_len);
 
 /* ---- Axle counter protocol (0x07) ---- */
 static void     uart_process_axle_counter(UART_PortRuntime_t *runtime);
@@ -1331,6 +1331,25 @@ static void uart_custom_module_online(UART_PortRuntime_t *runtime,
     uart_swap16(&runtime->ssz_buf[*dc_offset], reg_count);
 
     /*
+     * KGL 报警判决 —— 只对 has_alarm=1 的模块执行 (目前只有 ZK4 0x56;
+     * 交流/直流道岔盒 has_alarm=0, 行为不变).
+     * KGL = 实时数据区寄存器 1 (bit0~5 ↔ KEY1~KEY6, 1=闭合 / 0=断开).
+     * 判决口径与 Modbus 主站 / 计轴 / 直流3对线三条路径完全一致:
+     *   ALARM_TEMP 位 = 1 表示"无报警"; 低 6 位全 0 判为正常, 任一位为 1 判报警.
+     * ⚠ 2026-10-27 已确认: ZK4 与现有模块同极性, 不要单独翻转这一处.
+     * ⚠ 用的是已 swap 成主机序的 ssz_buf, 不是原始大端 resp.
+     */
+    if (profile->has_alarm != 0U) {
+        uint16_t kgl_val = runtime->ssz_buf[*dc_offset + 1U];
+
+        if ((kgl_val & 0x3fU) == 0U) {
+            ALARM_TEMP[runtime->port_idx] |= (1UL << module_idx);
+        } else {
+            ALARM_TEMP[runtime->port_idx] &= ~(1UL << module_idx);
+        }
+    }
+
+    /*
      * 拷贝 holding 寄存器 (跳过前 2 个寄存器, 从 data_offset + 4 字节开始).
      */
     holding_pos = (uint16_t)(runtime->holding_base + 2U
@@ -1353,11 +1372,11 @@ static void uart_custom_module_online(UART_PortRuntime_t *runtime,
      * 的数据帧还没发出去 —— 就是"本地报警、上位机正常"的错位.
      */
 
-    /* 曲线帧分发 (使用完整 SerialDataBuf 中的绝对偏移) */
+    /* 曲线帧分发 (使用完整 SerialDataBuf 中的绝对偏移).
+     * 带上 rx_len: 无曲线应答没有 FramFlag 段, 分发函数要靠它区分短帧,
+     * 否则会把 CRC 当帧标志读 (道岔盒/ZK4 都有这个短帧形态). */
     uart_handle_curve_frame_dispatch(runtime->port_idx, module_idx,
-                                     profile, ser_buf);
-
-    (void)rx_len;
+                                     profile, ser_buf, rx_len);
 }
 
 
@@ -1408,7 +1427,7 @@ static void uart_custom_module_offline(UART_PortRuntime_t *runtime,
 /*======================================================================*/
 static void uart_handle_curve_frame_dispatch(uint8_t port_idx, uint8_t module_idx,
                                              const UART_ModuleProfile_t *profile,
-                                             uint8_t *ser_buf)
+                                             uint8_t *ser_buf, uint16_t rx_len)
 {
     uint16_t flag_word;
     uint16_t seq_word;
@@ -1417,6 +1436,21 @@ static void uart_handle_curve_frame_dispatch(uint8_t port_idx, uint8_t module_id
     const uint8_t *resp;  /* 响应数据起始 = ser_buf + 11 (跳过 TCP 帧头) */
 
     resp = ser_buf + 11U;
+
+    /*
+     * 短帧: 无曲线时的应答只到实时值末尾, 没有 FramFlag/FramSeq 区.
+     *   ZK4:      [addr][03][reg0..28][CRC] = 62B, CRC 正好落在 flag 偏移上;
+     *   道岔盒:   无曲线应答同样不含曲线标志段.
+     * 若直接按固定偏移读, 读到的是 CRC (碰巧等于 0x8055/0x80FF 时会误触发
+     * 缓存/重传), 而且 Frame_sequence 不会被清零, 下一轮的请求仍带旧序号.
+     * 判定: 标志 2B + 序号 2B 必须都在 CRC 之前 → 总长 ≥ flag_off + 4
+     *       (ser_buf 的偏移 = 11 + resp 偏移; 这里 rx_len 只算应答本身).
+     * 短帧按普通帧处理: 清序号/残留曲线状态, 下次请求回到 00 00.
+     */
+    if (rx_len < (uint16_t)(profile->curve_flag_offset + 4U)) {
+        uart_handle_curve_normal_frame(port_idx, module_idx);
+        return;
+    }
 
     /* 读取 16 位 FrameFlag (大端序: 0x0000=普通帧, 0x8055=中间帧, 0x80FF=结束帧) */
     flag_word = ((uint16_t)resp[profile->curve_flag_offset] << 8)

@@ -77,7 +77,15 @@
 /*  队列数 = UART_PORT_COUNT (6路串口) + 1 (控制通道/日志)                */
 /*======================================================================*/
 #define TCP_SEND_QUEUE_COUNT           (UART_PORT_COUNT + 1U)
-#define TCP_SEND_BUF_SIZE              4096U   /* 4KB: 匹配 UART_SERIAL_BUF_SIZE */
+#define TCP_SEND_BUF_SIZE              4096U   /* 4KB: 匹配 UART_SERIAL_BUF_SIZE (实时帧) */
+/*
+ * 曲线帧槽长 (只用于曲线 FIFO / 曲线组帧).
+ * ZK4 一组曲线最长 40 帧 × 100 点 × 2B = 8000B, 上传帧 = 8000 + 19 = 8019B,
+ * 4KB 装不下 → 取 0x2200 (8704) 留约 700B 余量.
+ * ⚠ 改这个值必须同步挪 SDRAM 里的曲线 TX 缓冲基址 (bsp_rs485.h 的
+ *   SDRAM_CURVE_TX_BASE), FIFO 16 槽占的空间跟着变.
+ */
+#define TCP_CURVE_BUF_SIZE             0x2200U
 #define TCP_RECV_BUF_SIZE              512U
 #define TCP_SEND_RETRY_COUNT           10U     /* 单帧发送重试次数 */
 /*
@@ -101,7 +109,9 @@
 /*  - 曲线数据: FIFO 追加式 (不覆盖, 不丢包)                              */
 /*======================================================================*/
 #define CURVE_FIFO_DEPTH              16U    /* 曲线 FIFO 深度 */
-/* QX 缓存区结束于 0xC0005000 + 6×0x1E000 = 0xC00B9000, FIFO 基址取其后 */
+/* QX 缓存区结束于 0xC0006000 + 6×0x1E000 = 0xC00B9400 (最后一个模块的末字节),
+ * FIFO 基址取其后; FIFO 占 16 × 8708B ≈ 0x22040 → 结束于 0xC00E2040.
+ * 之后是每端口的曲线组帧缓冲 (SDRAM_CURVE_TX_BASE = 0xC00E3000, 见 .h). */
 #define CURVE_FIFO_BASE_ADDR          (SDRAM_BASE_ADDR + 0xC0000U)
 
 /*======================================================================*/
@@ -175,8 +185,8 @@ typedef struct {
 typedef struct {
     uint16_t len;                       /* 数据长度 (2B, 对齐) */
     uint8_t  reset_flag;                /* 看门狗复位码 */
-    uint8_t  send_buf[TCP_SEND_BUF_SIZE];
-} CurveFifoSlot_t;                      /* 4100 B, 4 字节对齐 */
+    uint8_t  send_buf[TCP_CURVE_BUF_SIZE];
+} CurveFifoSlot_t;                      /* 8708 B (含对齐), 放在 SDRAM */
 
 typedef struct {
     volatile uint32_t head;             /* 发送任务读取位置 */
@@ -297,8 +307,8 @@ void client_add_curve_to_tcp_send_buf(const void *buf, uint16_t len,
     if ((curve_fifo == NULL) || (buf == NULL) || (len == 0U)) {
         return;
     }
-    if (len > TCP_SEND_BUF_SIZE) {
-        len = TCP_SEND_BUF_SIZE;
+    if (len > TCP_CURVE_BUF_SIZE) {
+        len = TCP_CURVE_BUF_SIZE;
     }
 
     /* ---- 背压: FIFO 满则等待发送任务取走 (曲线数据不丢, 宁可短暂阻塞) ---- */
@@ -365,7 +375,9 @@ void client_send_pending(void)
     uint8_t i;
     TcpSendSlot_t *slot;
     err_t    err;
-    static uint8_t send_copy[TCP_SEND_BUF_SIZE];   /* 发送本地缓冲 (静态, 避免占用任务栈) */
+    /* 发送本地缓冲 (静态, 避免占用任务栈). 长度按曲线帧取: 实时帧只有 4KB 内,
+     * 但同一个缓冲也给曲线 FIFO 用, ZK4 一帧 8019B → 内部 RAM 多占 4.6KB. */
+    static uint8_t send_copy[TCP_CURVE_BUF_SIZE];
     uint16_t copy_len;
     uint8_t  copy_reset_flag;
 
