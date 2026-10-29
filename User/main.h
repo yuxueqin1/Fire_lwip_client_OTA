@@ -80,9 +80,13 @@ void WatchDog_Clear(void);
 
 #define AXLE_MAX_CHANNELS     8U    /* 计轴脉冲最大通道数 (实际 0,1,2, 留余量) */
 
-/* 直流3对线协议 (PortType = 0x08) 相关常量 */
-#define DC3WIRE_REALTIME_REGS   10U
-#define DC3WIRE_REALTIME_BYTES  (DC3WIRE_REALTIME_REGS * 2U)  /* = 20 */
+/*======================================================================*/
+/*  直流3对线协议 (PortType = 0x08) 相关常量                             */
+/*  实时寄存器个数由模块类型决定, 取自 uart_module_profiles[]:          */
+/*    普通站台门/站场联 0x51/0x52 = 10 寄存器 / 20 字节                 */
+/*    高频站台门/站场联 0x54/0x55 = 28 寄存器 / 56 字节                 */
+/*  故不再定义固定的 DC3WIRE_REALTIME_REGS / DC3WIRE_REALTIME_BYTES.    */
+/*======================================================================*/
 
 /* Exported macro ------------------------------------------------------------*/
 typedef            void        CPU_VOID;

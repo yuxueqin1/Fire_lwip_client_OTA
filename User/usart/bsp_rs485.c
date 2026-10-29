@@ -261,6 +261,9 @@ static const UART_ModuleProfile_t uart_module_profiles[] = {
     {FLFXG_DC3WIRE_ZCL,    10, 0,    1,     0,      20,      0,       0,       0,        0,       0,       0},
     /* ---- 防雷分线柜模块（高频） ---- */
     {FLFXG_AXLE_COUNTER_HIGH,   28, 0,    1,     0,      56,      0,       0,       0,        0,       0,       0},
+    /* 高频站台门/站场联: 实时值 28 寄存器 (56B). 曲线字段仍紧跟在实时值之后,   */
+    {FLFXG_DC3WIRE_ZTM_HIGH,    28, 0,    1,     0,      56,      0,       0,       0,        0,       0,       0},
+    {FLFXG_DC3WIRE_ZCL_HIGH,    28, 0,    1,     0,      56,      0,       0,       0,        0,       0,       0},
     /* ---- 哨兵条目 (未匹配到类型时的回退) ---- */
     {0x00,           13, 11,   1,     0,      0,       0,       0,       0,        0,       0,       0}
 };

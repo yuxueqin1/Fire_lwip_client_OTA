@@ -144,10 +144,13 @@ static void     uart_axle_counter_upload_pulse(uint8_t port_idx, uint8_t module_
 static void     uart_process_dc3wire(UART_PortRuntime_t *runtime);
 static uint16_t uart_dc3wire_module_exchange(uint8_t port_idx, uint8_t module_idx);
 static void     uart_dc3wire_online(UART_PortRuntime_t *runtime, uint8_t module_idx,
+                                    const UART_ModuleProfile_t *profile,
                                     uint16_t rx_len, uint16_t *dc_offset);
 static void     uart_dc3wire_offline(UART_PortRuntime_t *runtime, uint8_t module_idx,
+                                     const UART_ModuleProfile_t *profile,
                                      uint16_t *dc_offset);
 static void     uart_dc3wire_upload_curve(uint8_t port_idx, uint8_t module_idx,
+                                          const UART_ModuleProfile_t *profile,
                                           const uint8_t *resp, uint32_t link_mask);
 
 /* ---- Modbus slave callbacks ---- */
@@ -862,16 +865,20 @@ static void uart_task_handler(void *pvParameters)
                 if (g_debug_dc3w_enable &&
                     (g_debug_dc3w_port == 0U || g_debug_dc3w_port == (uint8_t)(port_idx + 1U))) {
                     uint8_t _m;
+                    uint16_t _off = 0;
                     printf("[DC3W-DBG] port=%d mask=0x%08lX len=%u",
                            port_idx + 1, runtime.link_mask, runtime.data_len);
                     for (_m = 0; _m < BoardCfgTab[port_idx].SlaveModuelNum; _m++) {
-                        uint16_t _off = (uint16_t)(_m * DC3WIRE_REALTIME_REGS);
                         printf(" | m%d[addr=%u reg0=%04X reg1=%04X reg2=%04X]",
                                _m,
                                BoardCfgTab[port_idx].SlaveModuelAddress[_m],
                                runtime.ssz_buf[_off],
                                runtime.ssz_buf[_off + 1],
                                runtime.ssz_buf[_off + 2]);
+                        /* 按模块实时寄存器个数累计偏移 (普通 10reg/20B, 高频 28reg/56B);
+                         * 高低频混挂时不能再按 _m * 固定长度算. */
+                        _off += (uint16_t)(uart_get_module_profile(
+                                    BoardCfgTab[port_idx].SlaveModuelType[_m])->realtime_bytes / 2U);
                     }
                     printf("\r\n");
                 }
@@ -2132,42 +2139,56 @@ static uint16_t uart_dc3wire_module_exchange(uint8_t port_idx, uint8_t module_id
 /*    + 电压采样1(2B ×0.01V) + ... + 电压采样N(2B ×0.01V)              */
 /*======================================================================*/
 static void uart_dc3wire_upload_curve(uint8_t port_idx, uint8_t module_idx,
+                                      const UART_ModuleProfile_t *profile,
                                       const uint8_t *resp, uint32_t link_mask)
 {
     uint8_t  device_id;
-    uint8_t  channel;       /* 曲线通道号 (寄存器13, resp[28..29] 低字节) */
-    uint16_t curve_len;     /* 曲线点数 (寄存器17, resp[36..37])        */
-    uint16_t point_count;   /* 75                                                                        */
-    uint32_t curve_time;    /* 曲线起始时间戳 (regs 15-16)                   */
+    uint8_t  channel;       /* 曲线通道号 (寄存器 rt+3, 低字节)          */
+    uint16_t curve_len;     /* 曲线点数 (寄存器 rt+7)                    */
+    uint16_t point_count;   /* 实际打包点数, 上限 75                     */
+    uint32_t curve_time;    /* 曲线起始时间戳 (寄存器 rt+5, rt+6)        */
     uint8_t *pkt;
     uint16_t pkt_offset;
     uint16_t i;
+    uint16_t rt_regs;       /* 本模块实时寄存器个数 (普通10 / 高频28)    */
+    uint16_t ch_off;        /* 通道号偏移              (reg rt+3)        */
+    uint16_t time_off;      /* 曲线起始时间戳偏移      (reg rt+5)        */
+    uint16_t len_off;       /* 曲线点数偏移            (reg rt+7)        */
+    uint16_t data_off;      /* 曲线数据起始偏移        (reg rt+8)        */
 
     if (resp == NULL) return;
 
+    /* 曲线字段紧跟在实时值区之后, 高低频只差实时值区长度:
+     *   reg N 位于 resp[2 + 2N] (应答无 byte_count, 见 uart_dc3wire_module_exchange).
+     *   普通(rt=10): flag=reg11 / 通道=reg13 / 时间=reg15-16 / 点数=reg17 / 数据=reg18
+     *   高频(rt=28): flag=reg29 / 通道=reg31 / 时间=reg33-34 / 点数=reg35 / 数据=reg36
+     * 故所有偏移统一写成 rt_regs 的表达式, 曲线逻辑本身不变. */
+    rt_regs  = (uint16_t)(profile->realtime_bytes / 2U);
+    ch_off   = (uint16_t)(2U + (uint16_t)(rt_regs + 3U) * 2U);
+    time_off = (uint16_t)(2U + (uint16_t)(rt_regs + 5U) * 2U);
+    len_off  = (uint16_t)(2U + (uint16_t)(rt_regs + 7U) * 2U);
+    data_off = (uint16_t)(2U + (uint16_t)(rt_regs + 8U) * 2U);
+
     device_id = BoardCfgTab[port_idx].SlaveModuelAddress[module_idx];
 
-    /* 寄存器13: CurveCHx — 曲线通道号 (2B BE)
-     * 应答帧格式: [addr][03] + 24B数据 + ...  (无 byte_count 字节)
-     * reg N 偏移 = 2 + N*2  →  reg13 = resp[28..29]
-     * 传感器用 1/2/3 表示三通道 (存于低字节 resp[29]);
-     * 上位机要求 0/1/2, 上传前需减 1.                          */
-    channel = resp[2 + 27];  /* reg13 低字节 = 传感器通道号 1/2/3 */
+    /* CurveCHx — 曲线通道号 (2B BE, 取低字节)
+     * 传感器用 1/2/3 表示三通道; 上位机要求 0/1/2, 上传前需减 1. */
+    channel = resp[ch_off + 1U];
     if (channel > 0U) {
         channel -= 1U;       /* 上位机要求 0/1/2 */
     }
 
-    /* 寄存器15-16: CHx_CurveTime — 曲线起始时间戳(秒) */
-    curve_time = ((uint32_t)resp[2 + 30] << 24)
-               | ((uint32_t)resp[2 + 31] << 16)
-               | ((uint32_t)resp[2 + 32] << 8)
-               |  (uint32_t)resp[2 + 33];
+    /* CHx_CurveTime — 曲线起始时间戳(秒), 4B 大端 */
+    curve_time = ((uint32_t)resp[time_off] << 24)
+               | ((uint32_t)resp[time_off + 1U] << 16)
+               | ((uint32_t)resp[time_off + 2U] << 8)
+               |  (uint32_t)resp[time_off + 3U];
 
-    /* 寄存器17: CHx_CurveLen — 有效数据点数 (固定75) */
-    curve_len  = ((uint16_t)resp[2 + 34] << 8) | (uint16_t)resp[2 + 35];
+    /* CHx_CurveLen — 有效数据点数 (固定 75) */
+    curve_len  = ((uint16_t)resp[len_off] << 8) | (uint16_t)resp[len_off + 1U];
     if (curve_len > 75U) curve_len = 75U;
 
-    /* 曲线数据从寄存器18开始 (resp offset 2+36) — 75×2=150 字节 */
+    /* 曲线数据从 reg rt+8 开始 — 最多 75×2=150 字节 */
     point_count = curve_len;
 
     /* 构建 TCP 曲线帧 */
@@ -2185,9 +2206,9 @@ static void uart_dc3wire_upload_curve(uint8_t port_idx, uint8_t module_idx,
 
     /* 拷贝电压采样点 (int16 ×0.01V, 低字节在前) */
     for (i = 0; i < point_count && pkt_offset < (UART_SERIAL_BUF_SIZE - 30U); i++) {
-        uint16_t offset = (uint16_t)(2U + 36U + i * 2U);
-        pkt[pkt_offset++] = resp[offset + 1]; /* 低字节 */
-        pkt[pkt_offset++] = resp[offset];     /* 高字节 */
+        uint16_t offset = (uint16_t)(data_off + i * 2U);
+        pkt[pkt_offset++] = resp[offset + 1U]; /* 低字节 */
+        pkt[pkt_offset++] = resp[offset];      /* 高字节 */
     }
 
     /* 构建完整 TCP 帧: [端口,主协议,子协议,帧标志(0x0B站台门/0x0A站场联),分机号,len(2B),link_mask(4B),曲线包] */
@@ -2196,12 +2217,16 @@ static void uart_dc3wire_upload_curve(uint8_t port_idx, uint8_t module_idx,
         uint8_t  module_type;
         uint16_t f_len;
 
-        /* 帧标志: 站台门(ZTM,0x51)曲线帧=0x0B, 站场联(ZCL,0x52)曲线帧=0x0A */
+        /* 帧标志: 站台门曲线帧=0x0B, 站场联曲线帧=0x0A.
+         * 高低频共用同一曲线帧格式, 只有实时值长度不同:
+         *   站台门 0x51 / 高频站台门 0x54 → 0x0B
+         *   站场联 0x52 / 高频站场联 0x55 → 0x0A */
         module_type = BoardCfgTab[port_idx].SlaveModuelType[module_idx];
         frame[0] = (uint8_t)(port_idx + 1U);
         frame[1] = BoardCfgTab[port_idx].MainProType;
         frame[2] = BoardCfgTab[port_idx].SubProType;
-        frame[3] = (module_type == FLFXG_DC3WIRE_ZTM) ? 0x0BU : 0x0AU;
+        frame[3] = ((module_type == FLFXG_DC3WIRE_ZTM) ||
+                    (module_type == FLFXG_DC3WIRE_ZTM_HIGH)) ? 0x0BU : 0x0AU;
         frame[4] = BoardCfgTab[port_idx].FenjiNum;
         *((uint16_t *)&frame[5]) = (uint16_t)(pkt_offset + 4U);
         /* link_mask 必须是 uart_published_link_mask() 取的"上一轮完整掩码",
@@ -2218,30 +2243,40 @@ static void uart_dc3wire_upload_curve(uint8_t port_idx, uint8_t module_idx,
 /*======================================================================*/
 /*  uart_dc3wire_online                                                  */
 /*  直流3对线模块在线处理:                                                */
-/*  1. 提取实时数据 24 字节 (跳过 addr+func, 无 byte_count)                 */
+/*  1. 提取实时数据 (profile->realtime_bytes: 普通20B/高频56B, 无 byte_count) */
 /*  2. 检查 KGL 报警位                                                    */
 /*  3. 检查 CurveFlag = 0x80FF → 触发曲线上传                             */
 /*  4. 保存 AllCurveFrame (用于下次查询的 curve_seq)                       */
 /*======================================================================*/
 static void uart_dc3wire_online(UART_PortRuntime_t *runtime,
-                                uint8_t module_idx, uint16_t rx_len,
-                                uint16_t *dc_offset)
+                                uint8_t module_idx,
+                                const UART_ModuleProfile_t *profile,
+                                uint16_t rx_len, uint16_t *dc_offset)
 {
     uint8_t *resp = (uint8_t *)&SerialDataBuf[runtime->port_idx][11];
     uint16_t curve_flag;
     uint16_t all_curve_frame;
     uint16_t kgl_val;
+    uint16_t rt_regs;   /* 本模块实时寄存器个数 (普通10 / 高频28) */
+    uint16_t rt_bytes;  /* 本模块实时数据字节数 (普通20 / 高频56) */
+    uint16_t flag_off;  /* CurveFlag 偏移   (reg rt+1)             */
+    uint16_t seq_off;   /* AllCurveFrame 偏移 (reg rt+2)           */
+
+    rt_regs  = (uint16_t)(profile->realtime_bytes / 2U);
+    rt_bytes = profile->realtime_bytes;
+    flag_off = (uint16_t)(2U + (uint16_t)(rt_regs + 1U) * 2U);
+    seq_off  = (uint16_t)(2U + (uint16_t)(rt_regs + 2U) * 2U);
 
     runtime->module_error[module_idx] = 0;
     runtime->module_offline[module_idx] = 0;                 /* 恢复在线: 清粘性离线标志 */
     runtime->module_last_ok_ms[module_idx] = HAL_GetTick();  /* 刷新离线判决的时间基准 */
     runtime->link_mask |= (1UL << module_idx);
 
-    /* 提取实时数据 24 字节 (resp[2] = 跳过 addr+func, 无 byte_count) */
-    if (rx_len >= (uint16_t)(2U + DC3WIRE_REALTIME_BYTES + 2U)) {
-        memcpy(&runtime->ssz_buf[*dc_offset], &resp[2], DC3WIRE_REALTIME_BYTES);
-        uart_swap16(&runtime->ssz_buf[*dc_offset], DC3WIRE_REALTIME_REGS);
-        runtime->data_len += DC3WIRE_REALTIME_BYTES;
+    /* 提取实时数据 (resp[2] = 跳过 addr+func, 无 byte_count) */
+    if (rx_len >= (uint16_t)(2U + rt_bytes + 2U)) {
+        memcpy(&runtime->ssz_buf[*dc_offset], &resp[2], rt_bytes);
+        uart_swap16(&runtime->ssz_buf[*dc_offset], rt_regs);
+        runtime->data_len += rt_bytes;
     }
 
     /* 报警检查: KGL (寄存器1, ssz_buf offset 1) */
@@ -2252,20 +2287,28 @@ static void uart_dc3wire_online(UART_PortRuntime_t *runtime,
         ALARM_TEMP[runtime->port_idx] &= ~(1UL << module_idx);
     }
 
-    /* 读取 CurveFlag (寄存器11, 偏移 2+22=24, 无 byte_count) */
-    curve_flag = ((uint16_t)resp[24] << 8) | (uint16_t)resp[25];
+    /* 读取 CurveFlag (寄存器 rt+1, 无 byte_count).
+     * ⚠ 必须先确认这两个字节不是 CRC: 帧尾占 rx_len-2..rx_len-1,
+     *   故要求 flag_off+1 < rx_len-2, 即 rx_len >= flag_off+4.
+     *   短帧(无曲线且未填充到 CurveFlag)按"无曲线"处理, 避免把 CRC 当标志. */
+    curve_flag = 0U;
+    if (rx_len >= (uint16_t)(flag_off + 4U)) {
+        curve_flag = ((uint16_t)resp[flag_off] << 8) | (uint16_t)resp[flag_off + 1U];
+    }
 
     /* CurveFlag = 0x80FF → 有曲线数据, 需要ACK机制 */
     if (curve_flag == 0x80FFU) {
-        /* 读取 AllCurveFrame (寄存器12, 偏移 2+24=26, 无 byte_count)
-         * 注意: 只有曲线帧长度足够时 resp[26..27] 才是 AllCurveFrame;
-         * 无曲线时 resp[26..27] 是 CRC, 读到的是随机值, 不能使用. */
-        all_curve_frame = ((uint16_t)resp[26] << 8) | (uint16_t)resp[27];
+        /* 读取 AllCurveFrame (寄存器 rt+2).
+         * 同样要求 seq 两字节位于 CRC 之前: rx_len >= seq_off+4. */
+        all_curve_frame = 0U;
+        if (rx_len >= (uint16_t)(seq_off + 4U)) {
+            all_curve_frame = ((uint16_t)resp[seq_off] << 8) | (uint16_t)resp[seq_off + 1U];
+        }
         if (all_curve_frame > 0U) {
             dc3wire_state[runtime->port_idx].curve_seq[module_idx] = all_curve_frame;
         }
 
-        uart_dc3wire_upload_curve(runtime->port_idx, module_idx,
+        uart_dc3wire_upload_curve(runtime->port_idx, module_idx, profile,
                                   resp,
                                   uart_published_link_mask(runtime->port_idx));
     } else {
@@ -2273,7 +2316,7 @@ static void uart_dc3wire_online(UART_PortRuntime_t *runtime,
         dc3wire_state[runtime->port_idx].curve_seq[module_idx] = 0x0000;
     }
 
-    *dc_offset += DC3WIRE_REALTIME_REGS;
+    *dc_offset += rt_regs;
 }
 
 
@@ -2282,17 +2325,21 @@ static void uart_dc3wire_online(UART_PortRuntime_t *runtime,
 /*  离线处理: SDRAM 填充 0xFFFF, 离线判决见 uart_module_check_offline      */
 /*======================================================================*/
 static void uart_dc3wire_offline(UART_PortRuntime_t *runtime,
-                                  uint8_t module_idx, uint16_t *dc_offset)
+                                  uint8_t module_idx,
+                                  const UART_ModuleProfile_t *profile,
+                                  uint16_t *dc_offset)
 {
     uint16_t i;
+    uint16_t rt_regs = (uint16_t)(profile->realtime_bytes / 2U);
 
     (void)uart_module_check_offline(runtime, module_idx);
 
-    for (i = 0; i < DC3WIRE_REALTIME_REGS; i++) {
+    /* 按本模块实时寄存器个数填 0xFFFF (普通10reg / 高频28reg) */
+    for (i = 0; i < rt_regs; i++) {
         runtime->ssz_buf[*dc_offset + i] = 0xFFFFU;
     }
-    *dc_offset += DC3WIRE_REALTIME_REGS;
-    runtime->data_len += DC3WIRE_REALTIME_BYTES;
+    *dc_offset += rt_regs;
+    runtime->data_len += profile->realtime_bytes;
 }
 
 
@@ -2308,6 +2355,7 @@ static void uart_process_dc3wire(UART_PortRuntime_t *runtime)
     uint8_t  module_count;
     uint16_t rx_len;
     uint16_t dc_offset = 0;
+    const UART_ModuleProfile_t *profile;
 
     if (runtime == NULL) return;
 
@@ -2321,6 +2369,10 @@ static void uart_process_dc3wire(UART_PortRuntime_t *runtime)
     runtime->data_len  = 0;
 
     for (m = 0; m < module_count; m++) {
+        /* 模块类型决定实时寄存器个数: 普通(0x51/0x52)=10/20B, 高频(0x54/0x55)=28/56B */
+        profile = uart_get_module_profile(
+            BoardCfgTab[runtime->port_idx].SlaveModuelType[m]);
+
         /* 校时 */
         if (changetime[runtime->port_idx] == 1U) {
             (void)uart_custom_send_adjust_time(
@@ -2332,7 +2384,7 @@ static void uart_process_dc3wire(UART_PortRuntime_t *runtime)
 
         /* 离线跳过: 连续3次失败后不再发请求/等超时, 每10个周期探测一次 */
         if (!uart_module_should_poll(runtime, m)) {
-            uart_dc3wire_offline(runtime, m, &dc_offset);
+            uart_dc3wire_offline(runtime, m, profile, &dc_offset);
             WDTUARTFLAG[runtime->port_idx] = 0;
             vTaskDelay(pdMS_TO_TICKS(1));
             continue;
@@ -2342,9 +2394,9 @@ static void uart_process_dc3wire(UART_PortRuntime_t *runtime)
         rx_len = uart_dc3wire_module_exchange(runtime->port_idx, m);
 
         if (rx_len > 0U) {
-            uart_dc3wire_online(runtime, m, rx_len, &dc_offset);
+            uart_dc3wire_online(runtime, m, profile, rx_len, &dc_offset);
         } else {
-            uart_dc3wire_offline(runtime, m, &dc_offset);
+            uart_dc3wire_offline(runtime, m, profile, &dc_offset);
         }
 
         WDTUARTFLAG[runtime->port_idx] = 0;

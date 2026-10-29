@@ -97,6 +97,8 @@ typedef struct {
 #define FLFXG_DC3WIRE_ZCL       0x52    /* 站场联采集 WBTQ402JH-1B3 */
 
 #define FLFXG_AXLE_COUNTER_HIGH      0x53    /* 高频计轴采集传感器 WBTQ301JH-1B3 */
+#define FLFXG_DC3WIRE_ZTM_HIGH      0x54    /* 高频站台门采集 WBTQ802JH-1B3 */
+#define FLFXG_DC3WIRE_ZCL_HIGH      0x55    /* 高频站场联采集 WBTQ402JH-1B3 */
 
 /* SDRAM curve buffer layout */
 /* Realtime data (SSZ): port_idx * 0x1000 bytes from SDRAM_BASE_ADDR */
