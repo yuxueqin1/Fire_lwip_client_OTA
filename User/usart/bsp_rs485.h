@@ -105,6 +105,19 @@ typedef struct {
  * 无转动方向字、一组曲线最长 40 帧 × 100 点 × 2B = 8000B */
 #define FLFXG_DCCJ_ZK4              0x56
 
+/* 2.3 轨道电路送端/受端采集盒 (太原北定制站):
+ *   WBTG402JH-1B3 送端 / WBTG403JH-1B3 受端, 标准 Modbus-RTU (03/04),
+ *   应答带 byte_count, 无曲线.
+ *   寄存器表用"同上 N 次"压缩: 首组 + 3 组重复
+ *     送端 = 117 个寄存器 (234B), 受端 = 133 个寄存器 (266B).
+ *   首组: reg0 软件版本, reg1 KGL (bit0~5 ↔ KEY1~6, 0=断开 1=闭合),
+ *         reg2~3 Unix 秒, 之后为 F/电压/电流等实时量.
+ *   ⚠ 受端一次读 133 个寄存器超过 Modbus 规范的 125 上限, 与高频 25Hz
+ *     0x48 一样按单次事务读取 (采集盒实际支持这种长应答).
+ *   走 PortType 0x04 (Modbus 主站) 轮询, 实时帧标志 0x00. */
+#define FLFXG_GD_23_J               0x57    /* 2.3 轨道电路受端 WBTG403JH-1B3 */
+#define FLFXG_GD_23_F               0x58    /* 2.3 轨道电路送端 WBTG402JH-1B3 */
+
 /* SDRAM curve buffer layout */
 /* Realtime data (SSZ): port_idx * 0x1000 bytes from SDRAM_BASE_ADDR */
 /*   6 路 × 0x1000 = 0x6000, 占 0xC0000000 ~ 0xC0005FFF                */

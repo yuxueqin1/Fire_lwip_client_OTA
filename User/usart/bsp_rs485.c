@@ -264,6 +264,16 @@ static const UART_ModuleProfile_t uart_module_profiles[] = {
      *     上传帧也不带方向字 (N+17), 采集盒数据原样组帧;
      *   - 曲线类型走 else 分支填 5 (直流), 见 uart_handle_curve_*_frame. */
     {FLFXG_DCCJ_ZK4,      29, 27,   1,     1,      58,      70,      68,      60,       62,       0,       1},
+    /* ---- 2.3 轨道电路模块 (太原北定制) ---- */
+    /* 标准的 Modbus-RTU 从机: 03/04 均可, 应答带 byte_count, 没有曲线区.
+     * 与 25Hz 轨道盒一样走 PortType 0x04 (Modbus 主站) 路径, 由 input_regs
+     * 决定一次读取的寄存器数; 实时值原样转发 (低字节在前), 固件不做换算.
+     * ⚠ holding_regs 只影响内部保持区副本 (跳过 reg0/reg1), 对外数据帧是
+     *   input_regs × 2 字节的全量实时寄存器, 改这里不会改变上传长度. */
+    /* 受端 WBTG403JH-1B3: 133 个输入寄存器 (266B), 首组 + 3 组"同上"     */
+    {FLFXG_GD_23_J,      133, 131,  1,     0,      0,       0,       0,       0,        0,       0,       0},
+    /* 送端 WBTG402JH-1B3: 117 个输入寄存器 (234B), 首组 + 3 组"同上"     */
+    {FLFXG_GD_23_F,      117, 115,  1,     0,      0,       0,       0,       0,        0,       0,       0},
     /* ---- 防雷分线柜模块 ---- */
     /* Axle Counter: 计轴采集传感器, 10 寄存器(20B), 带报警(KGL开关量), 非标准Modbus */
     {FLFXG_AXLE_COUNTER,       10, 0,    1,     0,      20,      0,       0,       0,        0,       0,       0},
