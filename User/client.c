@@ -530,57 +530,6 @@ static void client_handle_rx(const uint8_t *buf, uint16_t len)
         if (client_board_config_valid() == 0U) {
             return;  /* 配置非法, 丢弃 */
         }
-#if 0   /* ====== 调试阶段: 绕过 EEPROM (AT24C02 容量 256<450) ====== */
-        /*
-         * 原有 EEPROM 配置持久化流程.
-         * 通信板 (AT24C64D) 就绪后, 将上方 #if 0 改为 #if 1 即可恢复.
-         */
-        uint8_t ee_ret;
-
-        /*
-         * ---- EEPROM 配置持久化流程 ----
-         * 1. 读取 EEPROM 中的旧配置
-         * 2. 与新的 BoardCfgTab 比较
-         * 3. 相同 → 说明之前已保存过, 直接设置 download_flag
-         * 4. 不同 → 先保存曲线信息, 再保存新配置, 触发看门狗复位
-         */
-        ee_ret = EEPROM_Read(0, EEPROM_BLOCK_CONFIG,
-                             (void *)MramCfgDataBuf,
-                             MODE_8_BIT, BOARD_CONFIG_BYTES);
-        if (ee_ret != 0U) {
-            /*
-             * EEPROM 读取失败 (首次启动 EEPROM 为空属正常情况,
-             * 此时 MramCfgDataBuf 保持 BSS 零值, memcmp 不匹配后
-             * 将进入写入分支).
-             * 如果反复出现此日志, 请检查 I2C 硬件连接.
-             */
-        }
-
-        if (memcmp(MramCfgDataBuf, BoardCfgTab, BOARD_CONFIG_BYTES) == 0) {
-            /*
-             * 配置与 EEPROM 中存储的一致 — 之前已保存过.
-             * 注意: 原程序在此处有一大段注释掉的代码,
-             * 其逻辑是从 EEPROM 恢复曲线编号 (防止因复位丢失).
-             * 当前实现跳过此恢复逻辑 (与原程序最终行为一致).
-             */
-            download_flag = 1U;
-        } else {
-            /*
-             * 配置变更 — 先保存所有端口的曲线信息 (防丢失),
-             * 再保存新配置到 EEPROM, 最后触发看门狗复位.
-             */
-            client_save_curve_to_eeprom();
-            ee_ret = EEPROM_Write(0, EEPROM_BLOCK_CONFIG,
-                                  (void *)&BoardCfgTab[0].PortNum,
-                                  MODE_8_BIT, BOARD_CONFIG_BYTES);
-            if (ee_ret != 0U) {
-                /* EEPROM 写入失败! 配置未能持久化, 复位后仍为旧配置.
-                 * 可能原因: I2C 通信故障 / EEPROM 芯片损坏 / WP 被拉高.
-                 */
-            }
-            WTD_RESET = 1U;   /* 看门狗复位码: 1 = 配置变更复位 */
-        }
-#endif /* 调试阶段: 绕过 EEPROM */
 
         /*
          * ---- 调试阶段: 配置校验通过后直接生效 (不经过 EEPROM) ----
