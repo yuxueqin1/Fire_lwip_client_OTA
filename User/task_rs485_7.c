@@ -1176,7 +1176,7 @@ static void master_read_io_module_di(void)
  */
 static void send_mute_break_status_to_host(void)
 {
-    uint8_t frame[4];
+    uint8_t frame[7];
 
     if ((HAL_GetTick() - s_tcp_status_tick) < RS485_7_TCP_STATUS_PERIOD_MS) {
         return;
@@ -1191,6 +1191,9 @@ static void send_mute_break_status_to_host(void)
     frame[1] = 0xA5U;
     frame[2] = (s_io_cut_switch   != 0U) ? 1U : 0U;   /* 消音按钮按下 */
     frame[3] = (s_io_break_switch != 0U) ? 1U : 0U;   /* 断接卡断开报警 */
+    frame[4] =  0x00U;   /* 预留 */
+    frame[5] =  0x00U;   /* 预留 */
+    frame[6] =  0x00U;   /* 预留 */
 
     client_add_to_tcp_send_buf(frame, (uint16_t)sizeof(frame),
                                0U, (uint8_t)UART_PORT_COUNT);
