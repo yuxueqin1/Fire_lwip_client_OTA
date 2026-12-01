@@ -255,15 +255,19 @@ static const UART_ModuleProfile_t uart_module_profiles[] = {
     {FLFXG_DC_ZZJ6_HIGH,  26, 24,   0,     1,      52,      65,      63,      55,       57,       165,     2},
     /* S700K_C_HIGH: 高频四线制交流道岔, 44 个寄存器 (88 字节实时值), 4 分支 */
     {FLFXG_S700K_C_HIGH,  44, 42,   0,     1,      88,     100,      98,      90,       92,       300,     4},
-    /* DCCJ_ZK4: ZK4 转辙机, 29 个寄存器 (58B 实时值), 1 分支, 有 KGL 判决.
-     * 应答无 byte_count: [地址][03][reg0..28][FramFlag][FramNum][时间H/L][Datalen][100点]
-     *   → realtime 58B 从 resp[2] 起; FramFlag=reg29 → 2+29*2=60.
+    /* DCCJ_ZK4: ZK4 转辙机, 只上传前 28 个寄存器 (56B 实时值), 1 分支, 有 KGL 判决.
+     * 应答无 byte_count: [地址][03][reg0..27][曲线标志][FramFlag][FramNum][时间H/L][Datalen][曲线数据]
+     *   reg28 曲线标志 = resp[58..59] (0x5555 才有曲线, 不上传)
+     *   realtime 56B 从 resp[2] 起; FramFlag=reg29 → 2+29*2=60.
+     *   ⚠ realtime 与 FramFlag 之间夹着 reg28, 所以 data_offset 不能直接用
+     *     flag_off - realtime_bytes (=4), 要在 main.c 里再退 2 字节.
      * 与 AC/DC 道岔盒的差别:
      *   - has_alarm=1: reg1 = KGL (bit0~5 ↔ KEY1~KEY6), 需要报警判决;
+     *   - 曲线标志/曲线帧标识是两个寄存器, 其它道岔盒只有一个帧标识;
      *   - curve_direction_offset=0: 手册没有转动方向字, 0 是哨兵,
      *     上传帧也不带方向字 (N+17), 采集盒数据原样组帧;
      *   - 曲线类型走 else 分支填 5 (直流), 见 uart_handle_curve_*_frame. */
-    {FLFXG_DCCJ_ZK4,      29, 27,   1,     1,      58,      70,      68,      60,       62,       0,       1},
+    {FLFXG_DCCJ_ZK4,      28, 26,   1,     1,      56,      70,      68,      60,       62,       0,       1},
     /* ---- 2.3 轨道电路模块 (太原北定制) ---- */
     /* 标准的 Modbus-RTU 从机: 03/04 均可, 应答带 byte_count, 没有曲线区.
      * 与 25Hz 轨道盒一样走 PortType 0x04 (Modbus 主站) 路径, 由 input_regs

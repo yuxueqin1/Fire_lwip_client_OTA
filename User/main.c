@@ -1320,9 +1320,13 @@ static void uart_custom_module_online(UART_PortRuntime_t *runtime,
      *  → 从 resp[2] 开始.
      *  由 curve_flag_offset = data_offset + realtime_bytes 的关系可统一推导:
      *    带 len 的模块 data_offset = 3;  S700K 模块 data_offset = 2.
+     *  ⚠ ZK4 (0x56) 例外: 实时值 (reg0~27) 与 FramFlag (reg29) 之间还夹着
+     *    reg28 曲线标志, 它不上传, 所以 data_offset 要在公式结果上再退 2 字节
+     *    (60 - 56 - 2 = 2), 否则会把曲线标志当实时值拷进 SDRAM.
      */
     uint16_t data_offset = (profile->uses_custom_curve != 0U)
-                         ? (uint16_t)(profile->curve_flag_offset - profile->realtime_bytes)
+                         ? (uint16_t)(profile->curve_flag_offset - profile->realtime_bytes
+                                      - ((profile->module_type == FLFXG_DCCJ_ZK4) ? 2U : 0U))
                          : 3U;
 
     /* 交换字节序 (大端 → 小端) 并拷贝实时寄存器到 SDRAM. */
@@ -1424,6 +1428,7 @@ static void uart_custom_module_offline(UART_PortRuntime_t *runtime,
 /*  - 0x0000: 普通实时帧 (无曲线数据)                                       */
 /*  - 0x8055: 中间曲线帧 (缓存在 SDRAM)                                     */
 /*  - 0x80FF: 结束曲线帧 (缓存 + 上传全部曲线)                               */
+/*  ZK4 例外: reg28 曲线标志 (0x5555/0x0000) 先做门槛, reg29 才是上述帧标志. */
 /*======================================================================*/
 static void uart_handle_curve_frame_dispatch(uint8_t port_idx, uint8_t module_idx,
                                              const UART_ModuleProfile_t *profile,
@@ -1438,8 +1443,9 @@ static void uart_handle_curve_frame_dispatch(uint8_t port_idx, uint8_t module_id
     resp = ser_buf + 11U;
 
     /*
-     * 短帧: 无曲线时的应答只到实时值末尾, 没有 FramFlag/FramSeq 区.
-     *   ZK4:      [addr][03][reg0..28][CRC] = 62B, CRC 正好落在 flag 偏移上;
+     * 短帧: 无曲线时的应答不含 FramFlag/FramSeq 区.
+     *   ZK4:      [addr][03][reg0..28][CRC] = 62B (reg28 = 曲线标志),
+     *             CRC 正好落在 FramFlag 偏移上;
      *   道岔盒:   无曲线应答同样不含曲线标志段.
      * 若直接按固定偏移读, 读到的是 CRC (碰巧等于 0x8055/0x80FF 时会误触发
      * 缓存/重传), 而且 Frame_sequence 不会被清零, 下一轮的请求仍带旧序号.
@@ -1450,6 +1456,24 @@ static void uart_handle_curve_frame_dispatch(uint8_t port_idx, uint8_t module_id
     if (rx_len < (uint16_t)(profile->curve_flag_offset + 4U)) {
         uart_handle_curve_normal_frame(port_idx, module_idx);
         return;
+    }
+
+    /*
+     * ZK4 协议: reg28 是"曲线标志" (0x5555=有曲线 / 0x0000=无曲线),
+     * reg29 才是曲线帧标识 (0x8055/0x80FF). 其它道岔盒没有这个字, 不能套用.
+     * reg28 紧挨在 FramFlag 前 2 字节, 偏移 = curve_flag_offset - 2.
+     * 如果长度够到这里但 reg28 不是 0x5555 (例如无曲线帧多发了几字节),
+     * 必须按普通帧处理, 否则会把后面的 CRC/残留字节误认成曲线帧标志.
+     */
+    if (profile->module_type == FLFXG_DCCJ_ZK4) {
+        uint16_t present_word;
+
+        present_word = ((uint16_t)resp[profile->curve_flag_offset - 2U] << 8)
+                     | (uint16_t)resp[profile->curve_flag_offset - 1U];
+        if (present_word != DCCJ_ZK4_CURVE_PRESENT) {
+            uart_handle_curve_normal_frame(port_idx, module_idx);
+            return;
+        }
     }
 
     /* 读取 16 位 FrameFlag (大端序: 0x0000=普通帧, 0x8055=中间帧, 0x80FF=结束帧) */

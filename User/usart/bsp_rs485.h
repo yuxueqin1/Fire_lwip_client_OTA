@@ -100,10 +100,23 @@ typedef struct {
 #define FLFXG_DC3WIRE_ZTM_HIGH      0x54    /* 高频站台门采集 WBTQ802JH-1B3 */
 #define FLFXG_DC3WIRE_ZCL_HIGH      0x55    /* 高频站场联采集 WBTQ402JH-1B3 */
 
-/* 高频 ZK4 转辙机采集盒 WBTD925JH-1B3: 走 0x01 自定义曲线端口,
- * 与 AC/DC 道岔盒的差别: 应答无 byte_count、reg1 = KGL 开关量 (has_alarm=1)、
- * 无转动方向字、一组曲线最长 40 帧 × 100 点 × 2B = 8000B */
+/* 高频 ZK4 转辙机采集盒 WBTD925JH-1B3: 走 0x01 自定义曲线端口.
+ * 应答布局 (无 byte_count, reg 号从 0 起):
+ *   reg0~27   实时数据 (56B, 上传上位机)
+ *   reg28     曲线标志: 0x0000 无曲线 / 0x5555 有曲线 (不上传)
+ *   reg29     曲线帧标识: 0x8055 过程帧 / 0x80FF 结束帧
+ *   reg30     曲线帧序号
+ *   reg31~32  本组曲线开始时间 (Unix 时间高/低字)
+ *   reg33     本帧曲线数据长度 (点数)
+ *   reg34~134 曲线帧数据
+ * 与 AC/DC 道岔盒的差别: reg1 = KGL 开关量 (has_alarm=1)、无转动方向字、
+ * 曲线标志与曲线帧标识拆成两个寄存器、一组曲线最长 40 帧 × 100 点 × 2B = 8000B */
 #define FLFXG_DCCJ_ZK4              0x56
+
+/* ZK4 reg28 "曲线标志": 只有 0x5555 表示本帧带曲线数据, 0x0000 = 无曲线.
+ * 该字不属于上传数据, 只在 uart_handle_curve_frame_dispatch 里当门槛用 ——
+ * 其它道岔盒没有这个字, 不能套用. */
+#define DCCJ_ZK4_CURVE_PRESENT      0x5555U
 
 /* 2.3 轨道电路送端/受端采集盒 (太原北定制站):
  *   WBTG402JH-1B3 送端 / WBTG403JH-1B3 受端, 标准 Modbus-RTU (03/04),
