@@ -255,7 +255,7 @@ typedef enum {
 #define FW_VERSION_REVISION         0
 /*      55 已被 station-TaiyuanNorth 分支占用,
  *     两条线的版本号必须不同, 否则 OTA 端分不清是哪个站的固件. */
-#define FW_VERSION_BUILD            58
+#define FW_VERSION_BUILD            60
 
 #define FW_VERSION    ( (FW_VERSION_MAJOR    << 24) | \
                         (FW_VERSION_MINOR    << 16) | \
